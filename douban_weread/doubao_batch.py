@@ -1,0 +1,212 @@
+"""Compact, non-interactive book-list entry point for a host agent."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import unicodedata
+from dataclasses import dataclass
+
+from douban_weread.core.models import Edition
+from douban_weread.inbox_weread import WEREAD_LOOKUP_ERRORS, WeReadEditionLookup, WeReadLookupKind
+from douban_weread.inbox_wish import DoubanWishFlow, WISH_FLOW_ERRORS, WishFlowKind
+from douban_weread.providers.douban import DoubanBookSearchClient, DoubanProviderError
+from douban_weread.providers.douban.normalize import normalize_isbn
+from douban_weread.providers.weread.omni import omni_client_if_available
+from douban_weread.reconciliation import ReconciliationAction
+
+
+@dataclass(frozen=True)
+class Book:
+    title: str
+    author: str = ""
+    isbn: str = ""
+    subject_id: str = ""
+
+
+def parse_books(value: object) -> list[Book]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 20:
+        raise ValueError("Expected an array of 1–20 books")
+    books = []
+    for item in value:
+        fields = {"title", "author", "isbn", "subject_id"}
+        if not isinstance(item, dict) or "title" not in item or item.keys() - fields:
+            raise ValueError("Unexpected book fields")
+        if any(not isinstance(v, str) or len(v) > 200 for v in item.values()):
+            raise ValueError("Expected short string fields")
+        book = Book(**{key: val.strip() for key, val in item.items()})
+        if not book.title:
+            raise ValueError("Invalid title")
+        if book.subject_id and not (book.subject_id.isascii() and book.subject_id.isdigit()):
+            raise ValueError("Invalid subject ID")
+        if book.isbn and not normalize_isbn(book.isbn):
+            raise ValueError("Invalid ISBN")
+        books.append(book)
+    return books
+
+
+def title_key(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def author_key(value: str) -> str:
+    value = title_key(value)
+    if value.startswith("[") and "]" in value:
+        value = value.split("]", 1)[1]
+    return "".join(value.split())
+
+
+def _candidates(book: Book, search) -> list[Edition]:
+    if book.isbn:
+        edition = search.search_by_isbn(normalize_isbn(book.isbn))
+        editions = [edition] if edition and normalize_isbn(edition.isbn) == normalize_isbn(book.isbn) else []
+    else:
+        editions = search.search_by_title(book.title, count=20)
+    return list({
+        edition.douban_id: edition for edition in editions
+        if edition.douban_id
+        and title_key(edition.title) == title_key(book.title)
+        and (not book.author or author_key(book.author) in {author_key(a) for a in edition.authors})
+    }.values())
+
+
+_PRESERVED = {
+    ReconciliationAction.NOOP_ALREADY_READING: "reading",
+    ReconciliationAction.NOOP_ALREADY_READ: "read",
+    ReconciliationAction.REVIEW_OTHER_WISH_EDITION: "other_edition_wish",
+}
+
+
+def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool) -> list[dict]:
+    results = []
+    matched = []
+    for book in dict.fromkeys(books):
+        row = {"title": book.title}
+        results.append(row)
+        try:
+            candidates = _candidates(book, search)
+        except DoubanProviderError:
+            row["douban"] = "lookup_error"
+            continue
+        if not candidates:
+            row["douban"] = "no_match"
+            continue
+        if book.subject_id:
+            candidates = [edition for edition in candidates if edition.douban_id == book.subject_id]
+            if not candidates:
+                row["douban"] = "invalid_choice"
+                continue
+        if len(candidates) != 1:
+            row["douban"] = "choose"
+            row["choices"] = [
+                {"subject_id": e.douban_id, "title": e.title, "authors": e.authors,
+                 "publisher": e.publisher, "date": e.publish_date, "isbn": e.isbn}
+                for e in candidates
+            ]
+            continue
+        edition = candidates[0]
+        row["douban_url"] = f"https://book.douban.com/subject/{edition.douban_id}/"
+        if write:
+            try:
+                result = wish.commit(edition.douban_id)
+            except WISH_FLOW_ERRORS:
+                row["douban"] = "write_error"
+                continue
+            if result.kind is WishFlowKind.WRITTEN:
+                row["douban"] = "added"
+            elif result.kind is WishFlowKind.ALREADY_WISH:
+                row["douban"] = "already_wish"
+            else:
+                row["douban"] = _PRESERVED.get(getattr(result.decision, "action", None), "blocked")
+                if row["douban"] == "blocked":
+                    continue
+        else:
+            row["douban"] = "matched"
+        try:
+            result = lookup.lookup(edition)
+        except WEREAD_LOOKUP_ERRORS:
+            row["weread"] = "lookup_error"
+            continue
+        book_id = getattr(result.selected_edition, "weread_id", None)
+        if result.kind is not WeReadLookupKind.EXACT or not book_id:
+            row["weread"] = result.kind.value if result.kind is not WeReadLookupKind.EXACT else "no_id"
+            continue
+        if result.deep_link:
+            row["deep_link"] = result.deep_link
+        if write:
+            matched.append((row, book_id))
+        else:
+            row["weread"] = "matched"
+    if matched:
+        _sync_shelf(matched, shelf)
+    return results
+
+
+def _sync_shelf(matched: list[tuple[dict, str]], shelf) -> None:
+    try:
+        before = shelf.shelf_book_ids()
+    except WEREAD_LOOKUP_ERRORS:
+        for row, _ in matched:
+            row["weread"] = "shelf_check_failed"
+        return
+    pending = {}
+    for _, book_id in matched:
+        if book_id in before or book_id in pending:
+            continue
+        try:
+            response = shelf.add_to_shelf(book_id)
+            pending[book_id] = "submitted_unverified" if response.get("succ") in (1, "1") else "write_unverified"
+        except WEREAD_LOOKUP_ERRORS:
+            pending[book_id] = "write_unverified"
+    after = set()
+    if pending:
+        try:
+            after = shelf.shelf_book_ids()
+        except WEREAD_LOOKUP_ERRORS:
+            pass
+    for row, book_id in matched:
+        if book_id in before:
+            row["weread"] = "already_on_shelf"
+        elif book_id in after:
+            row["weread"] = "added_verified" if pending[book_id] == "submitted_unverified" else "present_verified"
+        else:
+            row["weread"] = pending[book_id]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
+    args = parser.parse_args()
+    try:
+        raw = sys.stdin.read(32769)
+        if len(raw) > 32768:
+            raise ValueError("Input exceeds limit")
+        books = parse_books(json.loads(raw))
+    except (ValueError, TypeError):
+        print('{"error":"invalid_book_list"}')
+        return 2
+    write = args.apply
+    if write and os.getenv("DOUBAN_DRY_RUN", "").strip().lower() in {"1", "true", "yes", "on"}:
+        print('{"error":"dry_run_enabled"}')
+        return 2
+    try:
+        shelf = omni_client_if_available() if write else None
+        if write and shelf is None:
+            print('{"error":"shelf_adapter_unavailable"}')
+            return 2
+        search = DoubanBookSearchClient()
+        rows = process_books(
+            books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
+            lookup=WeReadEditionLookup(), shelf=shelf, write=write,
+        )
+    except Exception:
+        print('{"error":"batch_execution_failed_check_account_state"}')
+        return 1
+    print(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

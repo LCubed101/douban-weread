@@ -1,0 +1,88 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from douban_weread.core.models import Edition
+from douban_weread.doubao_batch import Book, parse_books, process_books
+from douban_weread.inbox_weread import WeReadLookupKind
+from douban_weread.inbox_wish import WishFlowKind
+from douban_weread.providers.weread.omni import WeReadOmniClient
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.a = Edition(title="变量", douban_id="1")
+        self.b = Edition(title="白夜行", douban_id="2")
+        self.c = Edition(title="白夜行", douban_id="3")
+        self.search = Mock()
+        self.search.search_by_title.side_effect = lambda title, **_: {
+            "变量": [self.a, Edition(title="变量2", douban_id="9")],
+            "白夜行": [self.b, self.c],
+        }[title]
+        self.wish = Mock()
+        self.wish.commit.return_value = SimpleNamespace(kind=WishFlowKind.ALREADY_WISH)
+        self.lookup = Mock()
+        self.lookup.lookup.side_effect = lambda edition: SimpleNamespace(
+            kind=WeReadLookupKind.EXACT,
+            selected_edition=Edition(title=edition.title, weread_id="wr" + edition.douban_id),
+            deep_link="https://weread.qq.com/book-detail?v=test",
+        )
+        self.shelf = Mock()
+        self.shelf.shelf_book_ids.side_effect = [set(), {"wr1"}]
+        self.shelf.add_to_shelf.return_value = {"succ": 1}
+
+    def run_batch(self, books, *, write=True):
+        return process_books(
+            books, search=self.search, wish=self.wish, lookup=self.lookup,
+            shelf=self.shelf, write=write,
+        )
+
+    def test_ambiguity_does_not_block_other_books_and_noise_is_excluded(self):
+        rows = self.run_batch([Book("白夜行"), Book("变量"), Book("变量")])
+        self.assertEqual([row["douban"] for row in rows], ["choose", "already_wish"])
+        self.assertEqual(rows[1]["weread"], "added_verified")
+        self.wish.commit.assert_called_once_with("1")
+        self.shelf.add_to_shelf.assert_called_once_with("wr1")
+        self.assertEqual(self.shelf.shelf_book_ids.call_count, 2)
+
+    def test_selected_subject_is_rechecked_and_existing_shelf_is_preserved(self):
+        self.shelf.shelf_book_ids.side_effect = [{"wr3"}]
+        row, = self.run_batch([Book("白夜行", subject_id="3")])
+        self.wish.commit.assert_called_once_with("3")
+        self.assertEqual(row["weread"], "already_on_shelf")
+        self.shelf.add_to_shelf.assert_not_called()
+
+    def test_unrelated_subject_is_rejected(self):
+        row, = self.run_batch([Book("变量", subject_id="9")])
+        self.assertEqual(row["douban"], "invalid_choice")
+        self.wish.commit.assert_not_called()
+
+    def test_succ_without_readback_is_unverified(self):
+        self.shelf.shelf_book_ids.side_effect = [set(), set()]
+        row, = self.run_batch([Book("变量")])
+        self.assertEqual(row["weread"], "submitted_unverified")
+
+    def test_alternative_is_not_written(self):
+        self.lookup.lookup.side_effect = None
+        self.lookup.lookup.return_value = SimpleNamespace(
+            kind=WeReadLookupKind.ALTERNATIVE, selected_edition=self.a,
+        )
+        row, = self.run_batch([Book("变量")])
+        self.assertEqual(row["weread"], "alternative")
+        self.shelf.add_to_shelf.assert_not_called()
+
+    def test_read_only_never_writes(self):
+        row, = self.run_batch([Book("变量")], write=False)
+        self.assertEqual(row["weread"], "matched")
+        self.wish.commit.assert_not_called()
+        self.shelf.shelf_book_ids.assert_not_called()
+
+    def test_validate_all_inputs_before_running(self):
+        with self.assertRaises(ValueError):
+            parse_books([{"title": "变量"}, {"author": "何帆"}])
+
+    def test_full_shelf_readback_includes_items_beyond_first_200(self):
+        client = WeReadOmniClient()
+        client._run = Mock(return_value={"books": [{"bookId": str(i)} for i in range(350)]})
+        self.assertIn("349", client.shelf_book_ids())
+        client._run.assert_called_once_with("shelf", "sync", "--full", "--json")
