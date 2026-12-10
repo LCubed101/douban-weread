@@ -1,21 +1,21 @@
-# Douban × WeRead
+# Douban-Weread
 
-让你在飞书里发来的书名、ISBN 或书籍图片，经过识别后匹配豆瓣版本，并继续检查微信读书中的可读版本。
+把截图和书单里的书，送到豆瓣「想读」和微信读书。明确匹配的书可以同步，有多个版本时先选择。
 
-当前 V1 已支持：
+## 选择使用方式
 
-- 📖 书名搜索
-- 🔢 ISBN 精确搜索
-- 📷 本地 OCR 识别书籍图片（RapidOCR / ONNX Runtime）
-- 🤖 飞书机器人
-- ❤️ 豆瓣「想读」确认写入与回读验证
-- 📚 微信读书版本匹配与可用性检查
-- 🔔 微信读书可用性定期检查
-- 🍎 macOS LaunchAgent 后台自动启动
+| 入口 | 怎么用 | 当前状态 |
+| --- | --- | --- |
+| 飞书 Bot + RapidOCR | 在飞书发书名、ISBN 或图片。运行 Bot 的机器负责 OCR、豆瓣版本匹配和微信读书查询。 | 已可用。 |
+| 豆包工作 · 云电脑 | 发截图，Douban-Weread 技能识图后一次提交整批书。 | 技能已启用，批量流程已实测。豆瓣查询稳定性及 AI 额度节省仍在验收。 |
+| 云端批量 CLI | 提交 JSON 书单，按需同步豆瓣想读和微信读书书架。 | 已验证实际写入和回读，代码在 Draft PR #81。 |
+| flomo → 微信读书 | 从 flomo 读取荐书笔记，提取书名后匹配微信读书。 | 规划中。 |
 
-**不需要 OpenAI、Claude 或 Kimi API，也不会产生 LLM token 消耗。**
+云端版和豆包技能的源码、配置与实测记录见 [Draft PR #81](https://github.com/LCubed101/douban-weread/pull/81) 和 [云端批量使用说明](https://github.com/LCubed101/douban-weread/blob/codex/doubao-batch/docs/DOUBAO_BATCH.md)。
 
-> This project is self-hosted. Each user should create and use their own Feishu app, Douban session and WeRead API key. Never share or commit real cookies or secrets.
+飞书 Bot 的本地 RapidOCR 路径无需语言模型。豆包工作识图使用豆包账户的 AI 额度。云端版的微信读书书架写入需要用户自己的 `weread-omni` 登录态。
+
+本项目由用户自行部署。凭证留在实际运行环境。
 
 ## Requirements
 
