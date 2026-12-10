@@ -112,6 +112,7 @@ class BatchCatalogTests(unittest.TestCase):
         edition = Edition(title="测试书", weread_id="123")
         provider = Mock()
         provider.get_book.side_effect = [edition, None, None]
+        provider.search_books.return_value = [SimpleNamespace(book_id="123")]
         catalog = _BatchCatalog(provider)
         catalog.search_books("测试书", count=20)
         self.assertIs(catalog.get_book("123"), edition)
@@ -121,3 +122,28 @@ class BatchCatalogTests(unittest.TestCase):
         self.assertIsNone(catalog.get_book("456"))
         self.assertEqual(provider.get_book.call_count, 3)
         self.assertEqual(catalog.cache_hits, 1)
+
+
+class ParallelCatalogTests(unittest.TestCase):
+    def test_later_details_overlap_and_results_follow_requested_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from douban_weread.doubao_batch import _BatchCatalog
+
+        provider = Mock()
+        provider.search_books.return_value = [SimpleNamespace(book_id=str(i)) for i in range(4)]
+        barrier = Barrier(3)
+
+        def detail(book_id):
+            if book_id != "0":
+                barrier.wait(timeout=2)
+            return Edition(title=book_id)
+
+        provider.get_book.side_effect = detail
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            catalog = _BatchCatalog(provider, executor, workers=3)
+            catalog.search_books("测试")
+            self.assertEqual(catalog.get_book("0").title, "0")
+            provider.get_book.assert_called_once_with("0")
+            self.assertEqual([catalog.get_book(str(i)).title for i in range(1, 4)], ["1", "2", "3"])
+        self.assertEqual(provider.get_book.call_count, 4)

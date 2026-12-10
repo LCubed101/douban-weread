@@ -7,7 +7,10 @@ import json
 import os
 import sys
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import Lock
 from time import perf_counter
 from urllib.parse import urlsplit
 
@@ -177,33 +180,36 @@ def _sync_shelf(matched: list[tuple[dict, str]], shelf) -> None:
             row["weread"] = pending[book_id]
 
 
-def _time_call(metrics, name, call, *args, **kwargs):
+def _time_call(metrics, lock, name, call, *args, **kwargs):
     start = perf_counter()
     try:
         return call(*args, **kwargs)
     finally:
-        metric = metrics.setdefault(name, {"calls": 0, "seconds": 0.0})
-        metric["calls"] += 1
-        metric["seconds"] += perf_counter() - start
+        elapsed = perf_counter() - start
+        with lock:
+            metric = metrics.setdefault(name, {"calls": 0, "seconds": 0.0})
+            metric["calls"] += 1
+            metric["seconds"] += elapsed
 
 
 def _attach_lookup_timers(search, provider, metrics):
     """Measure requests inside the batch process without exposing queries or payloads."""
+    lock = Lock()
     transport = search._transport
 
     def timed_transport(url, headers):
         stage = "douban_search" if urlsplit(url).path == "/subject_search" else "douban_detail"
-        return _time_call(metrics, stage, transport, url, headers)
+        return _time_call(metrics, lock, stage, transport, url, headers)
 
     search._transport = timed_transport
     get_books = provider.search_books
     get_book = provider.get_book
 
     def timed_search(*args, **kwargs):
-        return _time_call(metrics, "weread_search", get_books, *args, **kwargs)
+        return _time_call(metrics, lock, "weread_search", get_books, *args, **kwargs)
 
     def timed_detail(*args, **kwargs):
-        return _time_call(metrics, "weread_detail", get_book, *args, **kwargs)
+        return _time_call(metrics, lock, "weread_detail", get_book, *args, **kwargs)
 
     provider.search_books = timed_search
     provider.get_book = timed_detail
@@ -212,19 +218,42 @@ def _attach_lookup_timers(search, provider, metrics):
 class _BatchCatalog:
     """Reuse successful book details within one invocation."""
 
-    def __init__(self, provider):
+    def __init__(self, provider, executor=None, workers=1):
         self.provider = provider
+        self.executor = executor
+        self.workers = workers
+        self.order: list[str] = []
+        self.pending = {}
         self.details: dict[str, Edition] = {}
         self.cache_hits = 0
 
     def search_books(self, keyword, *, count=10):
-        return self.provider.search_books(keyword, count=count)
+        # The previous search can stop at an exact match mid-window.
+        for future in self.pending.values():
+            future.cancel()
+        wait(self.pending.values())
+        self.pending.clear()
+        candidates = self.provider.search_books(keyword, count=count)
+        self.order = list(dict.fromkeys(candidate.book_id for candidate in candidates))
+        return candidates
+
+    def _get_detail(self, book_id):
+        if book_id in self.pending:
+            return self.pending.pop(book_id).result()
+        # Check the first candidate alone so exact top hits make one request.
+        if self.executor is None or book_id not in self.order[1:] or self.pending:
+            return self.provider.get_book(book_id)
+        start = self.order.index(book_id)
+        for candidate_id in self.order[start:start + self.workers]:
+            if candidate_id not in self.details:
+                self.pending[candidate_id] = self.executor.submit(self.provider.get_book, candidate_id)
+        return self.pending.pop(book_id).result()
 
     def get_book(self, book_id):
         if book_id in self.details:
             self.cache_hits += 1
             return self.details[book_id]
-        edition = self.provider.get_book(book_id)
+        edition = self._get_detail(book_id)
         if edition is not None:
             self.details[book_id] = edition
         return edition
@@ -234,7 +263,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
     parser.add_argument("--timing", action="store_true", help="Include read-only lookup timings")
+    parser.add_argument("--detail-workers", type=int, choices=(1, 2, 3), default=1,
+                        help="Maximum concurrent WeRead details for read-only runs")
     args = parser.parse_args()
+    if args.apply and args.detail_workers != 1:
+        parser.error("--detail-workers above 1 requires a read-only run")
     if args.apply and args.timing:
         parser.error("--timing requires a read-only run")
     try:
@@ -259,13 +292,19 @@ def main() -> int:
         metrics = {}
         if args.timing:
             _attach_lookup_timers(search, lookup.provider, metrics)
-        catalog = _BatchCatalog(lookup.provider)
-        lookup.provider = catalog
-        start = perf_counter()
-        rows = process_books(
-            books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
-            lookup=lookup, shelf=shelf, write=write,
-        )
+        with ExitStack() as stack:
+            executor = None
+            if args.detail_workers > 1:
+                executor = stack.enter_context(ThreadPoolExecutor(max_workers=args.detail_workers))
+            catalog = _BatchCatalog(lookup.provider, executor, args.detail_workers)
+            lookup.provider = catalog
+            start = perf_counter()
+            rows = process_books(
+                books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
+                lookup=lookup, shelf=shelf, write=write,
+            )
+            for future in catalog.pending.values():
+                future.cancel()
     except Exception:
         print('{"error":"batch_execution_failed_check_account_state"}')
         return 1
