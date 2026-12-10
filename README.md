@@ -1,6 +1,15 @@
-# Douban × WeRead
+# Douban-Weread
 
-让你在飞书里发来的书名、ISBN 或书籍图片，经过识别后匹配豆瓣版本，并继续检查微信读书中的可读版本。
+把书名、ISBN、截图里的书送到豆瓣「想读」和微信读书。明确版本可同步，多个版本先选择。
+
+| 使用入口 | 处理方式 |
+| --- | --- |
+| 豆包工作 · 云电脑 | **Douban-Weread** 技能用豆包识图，一次提交整批书，结果回到原对话。默认只读，明确要求才同步。 |
+| 飞书 Bot | 直接发送书名、ISBN 或图片。图片由运行 Bot 的机器使用 RapidOCR 识别。 |
+
+[豆包工作技能源码](skills/douban-weread/SKILL.md) · [云端批量入口与配置](docs/DOUBAO_BATCH.md)
+
+微信读书书架写入使用独立登录的 `weread-omni`。仅向已确认的微信读书条目尝试写入，写后从书架核实结果。
 
 当前 V1 已支持：
 
@@ -13,9 +22,9 @@
 - 🔔 微信读书可用性定期检查
 - 🍎 macOS LaunchAgent 后台自动启动
 
-**不需要 OpenAI、Claude 或 Kimi API，也不会产生 LLM token 消耗。**
+**飞书 Bot 的本地 RapidOCR 路径无需语言模型。豆包工作路径使用豆包账户的 AI 额度。**
 
-> This project is self-hosted. Each user should create and use their own Feishu app, Douban session and WeRead API key. Never share or commit real cookies or secrets.
+> This project is self-hosted. Configure credentials for the entry point you choose. The cloud CLI can run without a Feishu bot. Never share or commit real cookies or secrets.
 
 ## Requirements
 
@@ -24,7 +33,8 @@
 - Git
 - A Feishu app / bot if you want to use the chat interface
 - Your own Douban Cookie for authenticated Want-to-Read actions
-- Your own WeRead Agent API key for WeRead availability / shelf features
+- WeRead catalog lookup via an official Agent Gateway API key or configured `weread-omni`
+- A signed-in `weread-omni` account for bookshelf writes
 
 ## Quick start
 

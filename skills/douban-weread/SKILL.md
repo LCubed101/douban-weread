@@ -1,9 +1,9 @@
 ---
-name: book-router
+name: douban-weread
 description: 在豆包工作中把截图、书名或书单批量查到豆瓣和微信读书，按用户要求同步想读和书架。
 ---
 
-# Book Router
+# Douban-Weread
 
 在已配置的云端 douban-weread 仓库运行。用当前对话识图一次，按顺序提取并去重，每批最多 20 本。只传书名 `title`，以及可辨认的作者 `author` 和 ISBN `isbn`。缺失字段省略。
 
