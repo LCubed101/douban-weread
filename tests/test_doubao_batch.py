@@ -86,3 +86,21 @@ class BatchTests(unittest.TestCase):
         client._run = Mock(return_value={"books": [{"bookId": str(i)} for i in range(350)]})
         self.assertIn("349", client.shelf_book_ids())
         client._run.assert_called_once_with("shelf", "sync", "--full", "--json")
+
+
+class TimingTests(unittest.TestCase):
+    def test_times_successful_and_failed_requests_by_stage(self):
+        from douban_weread.doubao_batch import _attach_lookup_timers
+        search = SimpleNamespace(_transport=Mock(side_effect=[None, OSError("offline")]))
+        provider = SimpleNamespace(search_books=Mock(return_value=[]), get_book=Mock(return_value=None))
+        metrics = {}
+        _attach_lookup_timers(search, provider, metrics)
+        search._transport("https://book.douban.com/subject_search?search_text=test", {})
+        with self.assertRaises(OSError):
+            search._transport("https://book.douban.com/subject/1/", {})
+        self.assertEqual(provider.search_books("test", count=20), [])
+        self.assertIsNone(provider.get_book("1"))
+        self.assertEqual(
+            {name: value["calls"] for name, value in metrics.items()},
+            {"douban_search": 1, "douban_detail": 1, "weread_search": 1, "weread_detail": 1},
+        )

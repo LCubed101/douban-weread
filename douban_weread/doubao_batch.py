@@ -8,6 +8,8 @@ import os
 import sys
 import unicodedata
 from dataclasses import dataclass
+from time import perf_counter
+from urllib.parse import urlsplit
 
 from douban_weread.core.models import Edition
 from douban_weread.inbox_weread import WEREAD_LOOKUP_ERRORS, WeReadEditionLookup, WeReadLookupKind
@@ -175,10 +177,45 @@ def _sync_shelf(matched: list[tuple[dict, str]], shelf) -> None:
             row["weread"] = pending[book_id]
 
 
+def _time_call(metrics, name, call, *args, **kwargs):
+    start = perf_counter()
+    try:
+        return call(*args, **kwargs)
+    finally:
+        metric = metrics.setdefault(name, {"calls": 0, "seconds": 0.0})
+        metric["calls"] += 1
+        metric["seconds"] += perf_counter() - start
+
+
+def _attach_lookup_timers(search, provider, metrics):
+    """Measure requests inside the batch process without exposing queries or payloads."""
+    transport = search._transport
+
+    def timed_transport(url, headers):
+        stage = "douban_search" if urlsplit(url).path == "/subject_search" else "douban_detail"
+        return _time_call(metrics, stage, transport, url, headers)
+
+    search._transport = timed_transport
+    get_books = provider.search_books
+    get_book = provider.get_book
+
+    def timed_search(*args, **kwargs):
+        return _time_call(metrics, "weread_search", get_books, *args, **kwargs)
+
+    def timed_detail(*args, **kwargs):
+        return _time_call(metrics, "weread_detail", get_book, *args, **kwargs)
+
+    provider.search_books = timed_search
+    provider.get_book = timed_detail
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
+    parser.add_argument("--timing", action="store_true", help="Include read-only lookup timings")
     args = parser.parse_args()
+    if args.apply and args.timing:
+        parser.error("--timing requires a read-only run")
     try:
         raw = sys.stdin.read(32769)
         if len(raw) > 32768:
@@ -197,14 +234,24 @@ def main() -> int:
             print('{"error":"shelf_adapter_unavailable"}')
             return 2
         search = DoubanBookSearchClient()
+        lookup = WeReadEditionLookup()
+        metrics = {}
+        if args.timing:
+            _attach_lookup_timers(search, lookup.provider, metrics)
+        start = perf_counter()
         rows = process_books(
             books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
-            lookup=WeReadEditionLookup(), shelf=shelf, write=write,
+            lookup=lookup, shelf=shelf, write=write,
         )
     except Exception:
         print('{"error":"batch_execution_failed_check_account_state"}')
         return 1
-    print(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+    output = rows
+    if args.timing:
+        for metric in metrics.values():
+            metric["seconds"] = round(metric["seconds"], 3)
+        output = {"results": rows, "elapsed_seconds": round(perf_counter() - start, 3), "stages": metrics}
+    print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
     return 0
 
 
