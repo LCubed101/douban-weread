@@ -104,3 +104,20 @@ class TimingTests(unittest.TestCase):
             {name: value["calls"] for name, value in metrics.items()},
             {"douban_search": 1, "douban_detail": 1, "weread_search": 1, "weread_detail": 1},
         )
+
+
+class BatchCatalogTests(unittest.TestCase):
+    def test_reuses_successful_details_across_queries_but_rechecks_missing_details(self):
+        from douban_weread.doubao_batch import _BatchCatalog
+        edition = Edition(title="测试书", weread_id="123")
+        provider = Mock()
+        provider.get_book.side_effect = [edition, None, None]
+        catalog = _BatchCatalog(provider)
+        catalog.search_books("测试书", count=20)
+        self.assertIs(catalog.get_book("123"), edition)
+        catalog.search_books("9787542669964", count=20)
+        self.assertIs(catalog.get_book("123"), edition)
+        self.assertIsNone(catalog.get_book("456"))
+        self.assertIsNone(catalog.get_book("456"))
+        self.assertEqual(provider.get_book.call_count, 3)
+        self.assertEqual(catalog.cache_hits, 1)

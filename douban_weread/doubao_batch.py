@@ -209,6 +209,27 @@ def _attach_lookup_timers(search, provider, metrics):
     provider.get_book = timed_detail
 
 
+class _BatchCatalog:
+    """Reuse successful book details within one invocation."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.details: dict[str, Edition] = {}
+        self.cache_hits = 0
+
+    def search_books(self, keyword, *, count=10):
+        return self.provider.search_books(keyword, count=count)
+
+    def get_book(self, book_id):
+        if book_id in self.details:
+            self.cache_hits += 1
+            return self.details[book_id]
+        edition = self.provider.get_book(book_id)
+        if edition is not None:
+            self.details[book_id] = edition
+        return edition
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
@@ -238,6 +259,8 @@ def main() -> int:
         metrics = {}
         if args.timing:
             _attach_lookup_timers(search, lookup.provider, metrics)
+        catalog = _BatchCatalog(lookup.provider)
+        lookup.provider = catalog
         start = perf_counter()
         rows = process_books(
             books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
@@ -250,7 +273,12 @@ def main() -> int:
     if args.timing:
         for metric in metrics.values():
             metric["seconds"] = round(metric["seconds"], 3)
-        output = {"results": rows, "elapsed_seconds": round(perf_counter() - start, 3), "stages": metrics}
+        output = {
+            "results": rows,
+            "elapsed_seconds": round(perf_counter() - start, 3),
+            "stages": metrics,
+            "weread_detail_cache_hits": catalog.cache_hits,
+        }
     print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
     return 0
 
