@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -12,6 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Lock
 from time import perf_counter
+from urllib.error import URLError
 from urllib.parse import urlsplit
 
 from douban_weread.core.models import Edition
@@ -84,6 +86,36 @@ _PRESERVED = {
 }
 
 
+class _DoubanLookupError(DoubanProviderError):
+    def __init__(self, stage, category, http_status=None):
+        super().__init__(f"Douban {stage} lookup failed: {category}")
+        self.diagnostic = {"stage": stage, "category": category}
+        if http_status is not None:
+            self.diagnostic["http_status"] = http_status
+
+
+class _BatchDoubanSearch(DoubanBookSearchClient):
+    def _get_text(self, url):
+        stage = "search" if urlsplit(url).path == "/subject_search" else "detail"
+        try:
+            return super()._get_text(url)
+        except DoubanProviderError as exc:
+            status = re.fullmatch(r"Douban request failed with HTTP ([1-5][0-9]{2})", str(exc))
+            if status:
+                code = int(status.group(1))
+                category = {403: "forbidden", 418: "upstream_rejected", 429: "rate_limited"}.get(code, "http_error")
+                raise _DoubanLookupError(stage, category, code) from exc
+            if isinstance(exc.__cause__, URLError):
+                reason = exc.__cause__.reason
+                category = "timeout" if isinstance(reason, TimeoutError) else "network_error"
+                raise _DoubanLookupError(stage, category) from exc
+            raise _DoubanLookupError(stage, "provider_error") from exc
+        except TimeoutError as exc:
+            raise _DoubanLookupError(stage, "timeout") from exc
+        except OSError as exc:
+            raise _DoubanLookupError(stage, "network_error") from exc
+
+
 def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool) -> list[dict]:
     results = []
     matched = []
@@ -92,8 +124,9 @@ def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool
         results.append(row)
         try:
             candidates = _candidates(book, search)
-        except DoubanProviderError:
+        except DoubanProviderError as exc:
             row["douban"] = "lookup_error"
+            row["douban_error"] = getattr(exc, "diagnostic", {"category": "provider_error"})
             continue
         if not candidates:
             row["douban"] = "no_match"
@@ -287,7 +320,7 @@ def main() -> int:
         if write and shelf is None:
             print('{"error":"shelf_adapter_unavailable"}')
             return 2
-        search = DoubanBookSearchClient()
+        search = _BatchDoubanSearch()
         lookup = WeReadEditionLookup()
         metrics = {}
         if args.timing:

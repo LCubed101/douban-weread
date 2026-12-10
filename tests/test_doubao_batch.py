@@ -147,3 +147,27 @@ class ParallelCatalogTests(unittest.TestCase):
             provider.get_book.assert_called_once_with("0")
             self.assertEqual([catalog.get_book(str(i)).title for i in range(1, 4)], ["1", "2", "3"])
         self.assertEqual(provider.get_book.call_count, 4)
+
+
+class DoubanLookupDiagnosticTests(unittest.TestCase):
+    def test_http_error_reports_only_category_stage_and_status(self):
+        from douban_weread.doubao_batch import _BatchDoubanSearch
+
+        response = SimpleNamespace(status=429, body="untrusted upstream response")
+        search = _BatchDoubanSearch(transport=lambda *_: response)
+        row, = process_books([Book("测试")], search=search, wish=None, lookup=None, shelf=None, write=False)
+        self.assertEqual(row["douban"], "lookup_error")
+        self.assertEqual(row["douban_error"], {"stage": "search", "category": "rate_limited", "http_status": 429})
+        self.assertNotIn("untrusted", str(row))
+
+    def test_detail_timeout_does_not_print_raw_exception(self):
+        from douban_weread.doubao_batch import _BatchDoubanSearch, _DoubanLookupError
+
+        def transport(*args):
+            raise TimeoutError("untrusted upstream detail")
+
+        search = _BatchDoubanSearch(transport=transport)
+        with self.assertRaises(_DoubanLookupError) as captured:
+            search.get_by_subject_id("1")
+        self.assertEqual(captured.exception.diagnostic, {"stage": "detail", "category": "timeout"})
+        self.assertNotIn("untrusted", str(captured.exception))
