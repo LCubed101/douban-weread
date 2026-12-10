@@ -11,6 +11,7 @@ from douban_weread.adapters.feishu import (
     build_wish_confirmation_card,
 )
 from douban_weread.adapters.feishu_ocr import FeishuImageOcr, FeishuOcrError, ImageTextRecognizer
+from douban_weread.adapters.doubao_ocr import default_image_recognizer
 from douban_weread.adapters.local_ocr import LocalImageOcr, LocalOcrError
 from douban_weread.core.models import Edition
 from douban_weread.inbox import (
@@ -24,6 +25,7 @@ from douban_weread.inbox_ocr import extract_book_hint
 from douban_weread.inbox_weread import (
     WEREAD_LOOKUP_ERRORS,
     WeReadEditionLookup,
+    WeReadLookupKind,
 )
 from douban_weread.inbox_weread_watch import (
     WeReadWatchStoreLike,
@@ -36,6 +38,7 @@ from douban_weread.inbox_wish import (
     WishFlowKind,
 )
 from douban_weread.providers.douban import DoubanBookSearchClient, DoubanProviderError
+from douban_weread.providers.weread import omni_client_if_available
 
 
 class ResourceLike(Protocol):
@@ -74,6 +77,18 @@ class WishFlowLike(Protocol):
 
 class WeReadLookupLike(Protocol):
     def lookup(self, source_edition: Edition): ...
+
+
+class WeReadShelfWriterLike(Protocol):
+    def add_to_shelf(self, book_id: str): ...
+
+
+def _default_shelf_writer() -> WeReadShelfWriterLike | None:
+    """Auto add-to-shelf via weread-omni unless WEREAD_AUTO_ADD_SHELF is disabled."""
+    disabled = os.getenv("WEREAD_AUTO_ADD_SHELF", "1").strip().lower() in {"0", "false", "no", "off"}
+    if disabled:
+        return None
+    return omni_client_if_available()
 
 
 class CandidateSelectionStore:
@@ -144,14 +159,16 @@ def build_bot(
     wish_flow: WishFlowLike | None = None,
     weread_lookup: WeReadLookupLike | None = None,
     weread_watch_store: WeReadWatchStoreLike | None = None,
+    weread_shelf_writer: WeReadShelfWriterLike | None = None,
 ) -> ChannelLike:
     app_id, app_secret = _credentials()
     channel = channel_factory(app_id, app_secret)
     service = inbox_service or BookInboxService(DoubanBookSearchClient(), search_limit=5)
-    recognizer = image_recognizer or LocalImageOcr()
+    recognizer = image_recognizer or default_image_recognizer()
     flow = wish_flow or DoubanWishFlow()
     lookup = weread_lookup or WeReadEditionLookup()
     watch_store = weread_watch_store or default_watch_store()
+    shelf_writer = weread_shelf_writer or _default_shelf_writer()
     candidate_store = CandidateSelectionStore()
     message_lock = asyncio.Lock()
 
@@ -187,6 +204,7 @@ def build_bot(
                 event,
                 weread_lookup=lookup,
                 weread_watch_store=watch_store,
+                weread_shelf_writer=shelf_writer,
             )
         except WISH_FLOW_ERRORS as exc:
             chat_id = _card_event_text(event, "chat_id")
@@ -218,6 +236,7 @@ async def _handle_card_action(
     *,
     weread_lookup: WeReadLookupLike | None = None,
     weread_watch_store: WeReadWatchStoreLike | None = None,
+    weread_shelf_writer: WeReadShelfWriterLike | None = None,
 ):
     chat_id = _card_event_text(event, "chat_id")
     message_id = _card_event_text(event, "message_id")
@@ -244,6 +263,7 @@ async def _handle_card_action(
                 source_edition=source_edition,
                 weread_lookup=weread_lookup,
                 weread_watch_store=weread_watch_store,
+                weread_shelf_writer=weread_shelf_writer,
                 douban_write_completed=False,
             )
             await channel.send(
@@ -294,6 +314,7 @@ async def _handle_card_action(
         source_edition=source_edition if result.kind is WishFlowKind.WRITTEN else None,
         weread_lookup=weread_lookup,
         weread_watch_store=weread_watch_store,
+        weread_shelf_writer=weread_shelf_writer,
         douban_write_completed=result.kind is WishFlowKind.WRITTEN,
     )
 
@@ -323,6 +344,7 @@ def _with_weread_followup(
     source_edition: Edition | None,
     weread_lookup: WeReadLookupLike | None,
     weread_watch_store: WeReadWatchStoreLike | None,
+    weread_shelf_writer: WeReadShelfWriterLike | None = None,
     douban_write_completed: bool,
 ) -> tuple[str, bool]:
     if source_edition is None or weread_lookup is None:
@@ -339,6 +361,9 @@ def _with_weread_followup(
         return f"{base_text}\n\n微信读书查找暂时失败：{exc}\n{douban_note}", True
 
     response_text = f"{base_text}\n\n{weread_result.message}"
+    shelf_message = _add_to_weread_shelf(weread_result, weread_shelf_writer)
+    if shelf_message:
+        response_text = f"{response_text}\n{shelf_message}"
     if weread_watch_store is not None:
         watch_message = record_unavailable_watch(
             chat_id=chat_id,
@@ -349,6 +374,31 @@ def _with_weread_followup(
         if watch_message:
             response_text = f"{response_text}\n{watch_message}"
     return response_text, False
+
+
+def _add_to_weread_shelf(
+    weread_result: object,
+    shelf_writer: WeReadShelfWriterLike | None,
+) -> str | None:
+    """Add the matched readable WeRead edition to the shelf via weread-omni.
+
+    Returns a user-facing status line, or None when no write was attempted.
+    Failures never affect the Douban result that has already been reported.
+    """
+    if shelf_writer is None:
+        return None
+    kind = getattr(weread_result, "kind", None)
+    if kind not in {WeReadLookupKind.EXACT, WeReadLookupKind.ALTERNATIVE}:
+        return None
+    selected = getattr(weread_result, "selected_edition", None)
+    book_id = str(getattr(selected, "weread_id", "") or "").strip()
+    if not book_id:
+        return None
+    try:
+        shelf_writer.add_to_shelf(book_id)
+    except (*WEREAD_LOOKUP_ERRORS, OSError) as exc:
+        return f"微信读书加书架未完成：{exc}"
+    return "已自动加入微信读书书架。✅"
 
 
 def _card_event_text(event: object, field: str) -> str:
@@ -584,7 +634,11 @@ def main() -> None:
     print("Douban × WeRead Feishu Book Inbox starting via WebSocket...")
     print(
         "Image/OCR enabled. Douban Want-to-Read writes require two explicit card confirmations and read-back verification; "
-        "confirmed books are followed by a read-only WeRead Edition lookup, and unavailable matches are queued locally for recheck."
+        "confirmed books are followed by a WeRead Edition lookup, and unavailable matches are queued locally for recheck."
+    )
+    print(
+        "weread-omni shelf integration enabled: matched readable editions are added to the WeRead shelf automatically "
+        "when WEREAD_AUTO_ADD_SHELF=1 (default) and weread-omni is installed and logged in."
     )
     try:
         asyncio.run(channel.connect())

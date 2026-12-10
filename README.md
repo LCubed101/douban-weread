@@ -1,21 +1,26 @@
 # Douban-Weread
 
-把截图和书单里的书，送到豆瓣「想读」和微信读书。明确匹配的书可以同步，有多个版本时先选择。
+把书名、ISBN、截图里的书送到豆瓣「想读」和微信读书。明确版本可同步，多个版本先选择。
 
-## 选择使用方式
+## 选择你的入口
 
-| 入口 | 怎么用 | 当前状态 |
+| 入口 | 怎么用 | 状态 |
 | --- | --- | --- |
-| 飞书 Bot + RapidOCR | 在飞书发书名、ISBN 或图片。运行 Bot 的机器负责 OCR、豆瓣版本匹配和微信读书查询。 | 已可用。 |
-| 豆包工作 · 云电脑 | 发截图，Douban-Weread 技能识图后一次提交整批书。 | 技能已启用，批量流程已实测。豆瓣查询稳定性及 AI 额度节省仍在验收。 |
-| 云端批量 CLI | 提交 JSON 书单，按需同步豆瓣想读和微信读书书架。 | 已验证实际写入和回读，代码在 Draft PR #81。 |
+| 飞书 Bot + RapidOCR | 在飞书直接发书名、ISBN 或图片。运行机器做本地识图，再匹配豆瓣版本、标记想读并查询微信读书。 | 已可用。使用本地 OCR 时无需语言模型。 |
+| 豆包工作 · 云电脑 | 在豆包工作发截图，Douban-Weread 技能提取书名并一次提交整批。查到多个版本时请你选，其他明确的书继续处理。 | 已安装技能并验证云端批量查询。运行稳定性及 AI 额度节省仍在验收。 |
+| 豆瓣 + 微信读书 · CLI | 用已配置的云端批量入口提交 JSON 书单。默认只读，明确要求才开启同步。 | 已验证豆瓣写后回读和微信读书书架写后回读。 |
 | flomo → 微信读书 | 把 flomo 荐书文字或截图发给飞书 Bot，批量提取书名并返回微信读书链接。后续支持从 flomo 直接读取笔记并加入书架。 | **批量查书已实现**（V1.1，[PR #36](https://github.com/LCubed101/douban-weread/pull/36)，代码在 `agent/weread-shelf-baseline`）。**MCP 直连加书架待验收。** |
 
-云端版和豆包技能的源码、配置与实测记录见 [Draft PR #81](https://github.com/LCubed101/douban-weread/pull/81) 和 [云端批量使用说明](https://github.com/LCubed101/douban-weread/blob/codex/doubao-batch/docs/DOUBAO_BATCH.md)。
+[豆包工作技能源码](skills/douban-weread/SKILL.md) · [云端批量入口与配置](docs/DOUBAO_BATCH.md)
 
-飞书 Bot 的本地 RapidOCR 路径无需语言模型。豆包工作识图使用豆包账户的 AI 额度。云端版的微信读书书架写入需要用户自己的 `weread-omni` 登录态。
+### 同步规则
 
-本项目由用户自行部署。凭证留在实际运行环境。
+- 豆瓣已有「想读」「在读」或「读过」时保留状态。多个版本交给用户选择。
+- 微信读书查询使用官方 Gateway 或已配置的 `weread-omni`。书架写入需要独立登录的 `weread-omni` 账号。
+- 写入成功以写后回读为准。证据不足、查询出错、已提交但尚未核实分别显示。
+- 豆包工作识图会使用豆包账户额度。Book Router 只做一次批量调用，耗时受上游查询影响。
+
+每位用户配置自己的账号和凭证。配置留在实际运行环境。
 
 ## Requirements
 
@@ -24,9 +29,10 @@
 - Git
 - A Feishu app / bot if you want to use the chat interface
 - Your own Douban Cookie for authenticated Want-to-Read actions
-- Your own WeRead Agent API key for WeRead availability / shelf features
+- WeRead catalog lookup via an official Agent Gateway API key or configured `weread-omni`
+- A signed-in `weread-omni` account for bookshelf writes
 
-## Quick start
+## 飞书 Bot 快速开始
 
 Clone the repository:
 

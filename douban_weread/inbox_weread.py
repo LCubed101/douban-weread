@@ -7,7 +7,11 @@ from typing import Protocol
 
 from douban_weread.alignment import align_to_weread
 from douban_weread.core.models import Edition, WeReadStatus
-from douban_weread.providers.weread import WeReadClient, WeReadProviderError
+from douban_weread.providers.weread import (
+    WeReadClient,
+    WeReadProviderError,
+    omni_client_if_available,
+)
 
 
 class WeReadCatalogProvider(Protocol):
@@ -32,6 +36,17 @@ class WeReadLookupResult:
     message: str
 
 
+def _default_catalog_provider() -> WeReadCatalogProvider:
+    """Prefer the official gateway key; fall back to the local weread-omni CLI."""
+    api_key = os.getenv("WEREAD_API_KEY", "").strip()
+    if api_key:
+        return WeReadClient(api_key=api_key)
+    omni = omni_client_if_available()
+    if omni is not None:
+        return omni
+    return WeReadClient(api_key="")
+
+
 class WeReadEditionLookup:
     """Read-only post-Douban lookup for a readable WeRead Edition."""
 
@@ -41,7 +56,7 @@ class WeReadEditionLookup:
         *,
         search_limit: int = 20,
     ) -> None:
-        self.provider = provider or WeReadClient(api_key=os.getenv("WEREAD_API_KEY", ""))
+        self.provider = provider or _default_catalog_provider()
         self.search_limit = max(1, min(search_limit, 20))
 
     def lookup(self, source_edition: Edition) -> WeReadLookupResult:
