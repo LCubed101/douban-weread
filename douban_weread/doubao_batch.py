@@ -27,10 +27,19 @@ from douban_weread.reconciliation import ReconciliationAction
 
 @dataclass(frozen=True)
 class Book:
-    title: str
+    title: str = ""
     author: str = ""
     isbn: str = ""
     subject_id: str = ""
+    douban_url: str = ""
+
+
+def _subject_from_url(value: str) -> str:
+    parsed = urlsplit(value)
+    path = re.fullmatch(r"/subject/([0-9]{1,20})/?", parsed.path)
+    if parsed.scheme not in {"http", "https"} or parsed.netloc != "book.douban.com" or not path:
+        raise ValueError("Expected a Douban Book subject URL")
+    return path.group(1)
 
 
 def parse_books(value: object) -> list[Book]:
@@ -38,14 +47,18 @@ def parse_books(value: object) -> list[Book]:
         raise ValueError("Expected an array of 1–20 books")
     books = []
     for item in value:
-        fields = {"title", "author", "isbn", "subject_id"}
-        if not isinstance(item, dict) or "title" not in item or item.keys() - fields:
+        fields = {"title", "author", "isbn", "subject_id", "douban_url"}
+        if not isinstance(item, dict) or item.keys() - fields:
             raise ValueError("Unexpected book fields")
         if any(not isinstance(v, str) or len(v) > 200 for v in item.values()):
             raise ValueError("Expected short string fields")
         book = Book(**{key: val.strip() for key, val in item.items()})
-        if not book.title:
-            raise ValueError("Invalid title")
+        if not book.title and not book.douban_url:
+            raise ValueError("Expected a title or Douban URL")
+        if book.douban_url:
+            _subject_from_url(book.douban_url)
+            if book.subject_id:
+                raise ValueError("Choose a URL or a pending subject ID")
         if book.subject_id and not (book.subject_id.isascii() and book.subject_id.isdigit()):
             raise ValueError("Invalid subject ID")
         if book.isbn and not normalize_isbn(book.isbn):
@@ -66,7 +79,11 @@ def author_key(value: str) -> str:
 
 
 def _candidates(book: Book, search) -> list[Edition]:
-    if book.isbn:
+    if book.douban_url:
+        subject = _subject_from_url(book.douban_url)
+        edition = search.get_by_subject_id(subject)
+        editions = [edition] if edition and edition.douban_id == subject else []
+    elif book.isbn:
         edition = search.search_by_isbn(normalize_isbn(book.isbn))
         editions = [edition] if edition and normalize_isbn(edition.isbn) == normalize_isbn(book.isbn) else []
     else:
@@ -74,7 +91,8 @@ def _candidates(book: Book, search) -> list[Edition]:
     return list({
         edition.douban_id: edition for edition in editions
         if edition.douban_id
-        and title_key(edition.title) == title_key(book.title)
+        and (not book.title or title_key(edition.title) == title_key(book.title))
+        and (not book.isbn or normalize_isbn(edition.isbn) == normalize_isbn(book.isbn))
         and (not book.author or author_key(book.author) in {author_key(a) for a in edition.authors})
     }.values())
 
@@ -120,13 +138,18 @@ def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool
     results = []
     matched = []
     for book in dict.fromkeys(books):
-        row = {"title": book.title}
+        row = {"title": book.title or book.douban_url}
         results.append(row)
         try:
             candidates = _candidates(book, search)
         except DoubanProviderError as exc:
             row["douban"] = "lookup_error"
-            row["douban_error"] = getattr(exc, "diagnostic", {"category": "provider_error"})
+            diagnostic = getattr(exc, "diagnostic", {"category": "provider_error"})
+            row["douban_error"] = diagnostic
+            row["douban_message"] = {
+                "search": "豆瓣搜索暂不可用",
+                "detail": "豆瓣书籍详情暂不可用",
+            }.get(diagnostic.get("stage"), "豆瓣查询暂不可用")
             continue
         if not candidates:
             row["douban"] = "no_match"
@@ -145,6 +168,7 @@ def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool
             ]
             continue
         edition = candidates[0]
+        row["title"] = edition.title
         row["douban_url"] = f"https://book.douban.com/subject/{edition.douban_id}/"
         if write:
             try:

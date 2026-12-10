@@ -171,3 +171,41 @@ class DoubanLookupDiagnosticTests(unittest.TestCase):
             search.get_by_subject_id("1")
         self.assertEqual(captured.exception.diagnostic, {"stage": "detail", "category": "timeout"})
         self.assertNotIn("untrusted", str(captured.exception))
+
+
+class DirectDoubanUrlTests(unittest.TestCase):
+    def test_explicit_link_uses_details_even_when_title_search_is_forbidden(self):
+        from douban_weread.doubao_batch import _BatchDoubanSearch
+
+        urls = []
+
+        def transport(url, _headers):
+            urls.append(url)
+            if "/subject_search" in url:
+                return SimpleNamespace(status=403, body="forbidden")
+            return SimpleNamespace(status=200, body='<span property="v:itemreviewed">夜晚的潜水艇</span>')
+
+        search = _BatchDoubanSearch(transport=transport)
+        lookup = Mock()
+        lookup.lookup.return_value = SimpleNamespace(kind=WeReadLookupKind.NOT_FOUND, selected_edition=None)
+        rows = process_books(
+            parse_books([
+                {"title": "夜晚的潜水艇"},
+                {"douban_url": "https://book.douban.com/subject/35005045/?from=test"},
+            ]),
+            search=search, wish=None, lookup=lookup, shelf=None, write=False,
+        )
+        self.assertEqual(rows[0]["douban_error"]["http_status"], 403)
+        self.assertEqual(rows[0]["douban_message"], "豆瓣搜索暂不可用")
+        self.assertEqual(rows[1]["douban"], "matched")
+        self.assertEqual(rows[1]["title"], "夜晚的潜水艇")
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(urls[1], "https://book.douban.com/subject/35005045/")
+        lookup.lookup.assert_called_once()
+
+    def test_rejects_lookalike_host_or_pending_choice_with_url(self):
+        for url in ("https://book.douban.com.example/subject/1/", "https://book.douban.com@localhost/subject/1/"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                parse_books([{"douban_url": url}])
+        with self.assertRaises(ValueError):
+            parse_books([{"douban_url": "https://book.douban.com/subject/1/", "subject_id": "1"}])
