@@ -9,8 +9,7 @@
 | 飞书 Bot + RapidOCR | 在飞书发书名、ISBN 或图片。运行 Bot 的机器负责 OCR、豆瓣版本匹配和微信读书查询。 | 已可用。 |
 | 豆包工作 · 云电脑 | 发截图，Douban-Weread 技能识图后一次提交整批书。 | 技能已启用，批量流程已实测。豆瓣查询稳定性及 AI 额度节省仍在验收。 |
 | 云端批量 CLI | 提交 JSON 书单，按需同步豆瓣想读和微信读书书架。 | 已验证实际写入和回读，代码在 Draft PR #81。 |
-| flomo 内容 → 微信读书查询 | 把 flomo 荐书文字或截图发给飞书 Bot，批量提取书名并返回微信读书匹配结果。 | V1.1 已实现，见 [PR #36](https://github.com/LCubed101/douban-weread/pull/36)，代码在 `agent/weread-shelf-baseline`。 |
-| flomo MCP → 微信读书书架 | 直接从 flomo 按标签读取笔记，再查书并加入微信读书书架。 | 独立工作流待接线和端到端验收。 |
+| flomo → 微信读书 | 把 flomo 荐书文字或截图发给飞书 Bot，批量提取书名并返回微信读书链接。后续支持从 flomo 直接读取笔记并加入书架。 | **批量查书已实现**（V1.1，[PR #36](https://github.com/LCubed101/douban-weread/pull/36)，代码在 `agent/weread-shelf-baseline`）。**MCP 直连加书架待验收。** |
 
 云端版和豆包技能的源码、配置与实测记录见 [Draft PR #81](https://github.com/LCubed101/douban-weread/pull/81) 和 [云端批量使用说明](https://github.com/LCubed101/douban-weread/blob/codex/doubao-batch/docs/DOUBAO_BATCH.md)。
 
