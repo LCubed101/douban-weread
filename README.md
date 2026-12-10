@@ -2,29 +2,25 @@
 
 把书名、ISBN、截图里的书送到豆瓣「想读」和微信读书。明确版本可同步，多个版本先选择。
 
-| 使用入口 | 处理方式 |
-| --- | --- |
-| 豆包工作 · 云电脑 | **Douban-Weread** 技能用豆包识图，一次提交整批书，结果回到原对话。默认只读，明确要求才同步。 |
-| 飞书 Bot | 直接发送书名、ISBN 或图片。图片由运行 Bot 的机器使用 RapidOCR 识别。 |
+## 选择你的入口
+
+| 入口 | 怎么用 | 状态 |
+| --- | --- | --- |
+| 飞书 Bot + RapidOCR | 在飞书直接发书名、ISBN 或图片。运行机器做本地识图，再匹配豆瓣版本、标记想读并查询微信读书。 | 已可用。使用本地 OCR 时无需语言模型。 |
+| 豆包工作 · 云电脑 | 在豆包工作发截图，Douban-Weread 技能提取书名并一次提交整批。查到多个版本时请你选，其他明确的书继续处理。 | 已安装技能并验证云端批量查询。运行稳定性及 AI 额度节省仍在验收。 |
+| 豆瓣 + 微信读书 · CLI | 用已配置的云端批量入口提交 JSON 书单。默认只读，明确要求才开启同步。 | 已验证豆瓣写后回读和微信读书书架写后回读。 |
+| flomo → 微信读书 | 拟从 flomo MCP 读取荐书笔记，由支持工具调用的助手提取书单，再查书和同步。 | 规划中。 |
 
 [豆包工作技能源码](skills/douban-weread/SKILL.md) · [云端批量入口与配置](docs/DOUBAO_BATCH.md)
 
-微信读书书架写入使用独立登录的 `weread-omni`。仅向已确认的微信读书条目尝试写入，写后从书架核实结果。
+### 同步规则
 
-当前 V1 已支持：
+- 豆瓣已有「想读」「在读」或「读过」时保留状态。多个版本交给用户选择。
+- 微信读书查询使用官方 Gateway 或已配置的 `weread-omni`。书架写入需要独立登录的 `weread-omni` 账号。
+- 写入成功以写后回读为准。证据不足、查询出错、已提交但尚未核实分别显示。
+- 豆包工作识图会使用豆包账户额度。Book Router 只做一次批量调用，耗时受上游查询影响。
 
-- 📖 书名搜索
-- 🔢 ISBN 精确搜索
-- 📷 本地 OCR 识别书籍图片（RapidOCR / ONNX Runtime）
-- 🤖 飞书机器人
-- ❤️ 豆瓣「想读」确认写入与回读验证
-- 📚 微信读书版本匹配与可用性检查
-- 🔔 微信读书可用性定期检查
-- 🍎 macOS LaunchAgent 后台自动启动
-
-**飞书 Bot 的本地 RapidOCR 路径无需语言模型。豆包工作路径使用豆包账户的 AI 额度。**
-
-> This project is self-hosted. Configure credentials for the entry point you choose. The cloud CLI can run without a Feishu bot. Never share or commit real cookies or secrets.
+每位用户配置自己的账号和凭证。配置留在实际运行环境。
 
 ## Requirements
 
@@ -36,7 +32,7 @@
 - WeRead catalog lookup via an official Agent Gateway API key or configured `weread-omni`
 - A signed-in `weread-omni` account for bookshelf writes
 
-## Quick start
+## 飞书 Bot 快速开始
 
 Clone the repository:
 
