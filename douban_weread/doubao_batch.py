@@ -23,6 +23,8 @@ from douban_weread.inbox_weread import WEREAD_LOOKUP_ERRORS, WeReadEditionLookup
 from douban_weread.inbox_wish import DoubanWishFlow, WISH_FLOW_ERRORS, WishFlowKind
 from douban_weread.providers.douban import DoubanBookSearchClient, DoubanProviderError
 from douban_weread.providers.douban.normalize import normalize_isbn
+from douban_weread.providers.douban.interest import DoubanBookInterestClient
+from douban_weread.inbox_wish import _read_cookie_env
 from douban_weread.providers.weread import WeReadClient, WeReadProviderError, omni_client_if_available
 from douban_weread.reconciliation import ReconciliationAction
 
@@ -114,6 +116,31 @@ class _DoubanLookupError(DoubanProviderError):
             self.diagnostic["http_status"] = http_status
 
 
+class _BatchInterest(DoubanBookInterestClient):
+    """Distinguish rejection before a write from an uncertain mutation."""
+
+    stage = "interest"
+    forbidden = None
+
+    def _request(self, method, url, *, body=None):
+        if method == "POST":
+            self.stage = "post"
+        response = super()._request(method, url, body=body)
+        if response.status == 403:
+            self.forbidden = {"stage": self.stage, "category": "forbidden", "http_status": 403,
+                              "mutation_attempted": self.stage in ("post", "readback")}
+        if method == "POST":
+            self.stage = "readback"
+        return response
+
+    def mark_wish(self, subject_id, *, confirmed=False):
+        self.stage = "auth"
+        try:
+            return super().mark_wish(subject_id, confirmed=confirmed)
+        finally:
+            self.stage = "interest"
+
+
 class _BatchDoubanSearch(DoubanBookSearchClient):
     _paused: tuple[str, str, int] | None = None
 
@@ -188,12 +215,19 @@ def _commit_wish(wish, edition, row):
     if wish is None:
         row["douban"] = "wish_unavailable"
         return
+    client = getattr(wish, "interest_provider", None)
+    if isinstance(client, _BatchInterest):
+        client.forbidden = None
     try:
         result = wish.commit(edition.douban_id)
     except WISH_FLOW_ERRORS + (HTTPException,) as exc:
         row["douban"] = "write_error"
         if isinstance(exc, _DoubanLookupError):
             row["douban_error"] = exc.diagnostic
+        elif isinstance(client, _BatchInterest) and client.forbidden:
+            row["douban_error"] = client.forbidden
+        if row.get("douban_error", {}).get("http_status") == 403:
+            row["douban_isbn"] = edition.isbn
         return
     if result.kind is WishFlowKind.WRITTEN:
         row["douban"] = "added"
@@ -476,7 +510,8 @@ def main(argv=None) -> int:
         search = None if args.weread_only else _BatchDoubanSearch()
         if write:
             try:
-                wish = DoubanWishFlow(search_provider=search)
+                interest = _BatchInterest(cookie=_read_cookie_env())
+                wish = DoubanWishFlow(search_provider=search, interest_provider=interest)
             except WISH_FLOW_ERRORS:
                 pass
         metrics = {}
@@ -493,6 +528,10 @@ def main(argv=None) -> int:
                 books, search=search, wish=wish, lookup=lookup, shelf=shelf, write=write,
                 weread_only=args.weread_only, douban_only=args.douban_only,
             )
+            if write and os.getenv("DOUBAN_EGO_HANDOFF") == "1":
+                from douban_weread.ego_handoff import KEY, attach
+                user = interest._validate_local_cookie() if wish is not None else None
+                attach(rows, books, user.user_id if user and user.ok else None, KEY)
             for future in catalog.pending.values():
                 future.cancel()
     except Exception:

@@ -38,3 +38,25 @@ JSON
 每批缓存成功的搜索和详情。微信读书查询可与下一本豆瓣查询重叠。只读时首个候选单独核对，其余微信读书详情最多并发 3 个，仍按搜索顺序判定；`--detail-workers 1` 可切回串行。这个参数不控制豆瓣。写模式中微信详情串行，两端写操作不并发。
 
 只读时可加 `--timing`，输出 `results`、`weread_provider`、`elapsed_seconds`、`stages`、`weread_search_cache_hits` 和 `weread_detail_cache_hits`。分段时间按请求累加，实际耗时看 `elapsed_seconds`。未加选项时保留原数组格式。
+
+## 可选的 Mac 接力
+
+只在已配对的私有豆包工作会话使用。每台云电脑各自生成签名密钥，Mac 只保留公钥并绑定一个会话。云端私有启动器设置 `DOUBAN_EGO_HANDOFF=1`。只有用户授权同步时的豆瓣 403（包括本批因此跳过的书）生成一条批量回执。只读、418、429、微信读书错误、版本待选均不生成。提交和写后回读出现 403 只允许本机核对。其他 403 先在本机重新匹配再决定是否补标。微信读书仍只在原环境执行。
+
+在云端项目目录中用原有私有环境运行以下命令配对。选择自己已标记的版本做只读验收。不要转发私钥，输出只有公钥和签名的只读任务。签名串有防篡改能力，不提供加密，含有书目和账号校验信息，请勿发布。云端要将本仓库技能中转发 DW1 的规则加入原技能。
+
+```bash
+.venv/bin/python -m douban_weread.ego_handoff --pair --subject SUBJECT_ID --isbn ISBN
+```
+
+Mac 需要 Node 20+、已登录同一账号的 Ego Lite、已授权的豆包 CLI 和完整的豆瓣历史索引。在本地 `~/.local/share/douban-weread/ego/pair.json` 保存 `session`（原会话 ID 字符串）和 `public`（去掉 DWPK1. 的公钥），目录权限 700，文件权限 600。只绑定自己控制的云电脑。日常用当前工作树和项目虚拟环境运行。
+
+```bash
+python -B -m douban_weread.ego_local
+python -B -m douban_weread.ego_local --status
+python -B -m douban_weread.ego_local --resume
+```
+
+首条命令可由 macOS LaunchAgent 每三分钟单次执行。只读导出指定会话到内存，只检查助手回复中的签名串，不发提示词，不保存聊天。签名串 24 小时内有效，Mac 需要在线且用户已登录。缺少签名、任务串未转发、过期、账号不符、无法确认版本或状态时不会新增想读。查询记录保存在上述私有目录，状态含新增并回读成功 added_verified、保留 wish/reading/read、人工复核 review 和未核实 unverified。遇到人机验证时交还 Ego Lite，完成后运行第三条命令。不要自动处理验证码。已尝试保存后中断的任务仅回读。
+
+在 Mac 停用独立定时任务可执行 `launchctl bootout gui/$(id -u)/com.lcubed.douban-weread.ego-handoff`，并移走同名 LaunchAgent plist 以免下次登录加载。云端移除上述开关即可停止生成任务。不要启动飞书机器人。
