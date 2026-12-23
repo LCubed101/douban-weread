@@ -4,6 +4,11 @@ import sys
 
 
 def main() -> None:
+    if sys.argv[1:3] == ["weread", "batch"]:
+        from douban_weread.doubao_batch import main as batch
+
+        raise SystemExit(batch(["--weread-only", *sys.argv[3:]]))
+
     if len(sys.argv) > 2 and sys.argv[1:3] == ["weread", "capabilities"]:
         from douban_weread.weread_capabilities_cli import run as run_weread_capabilities
 

@@ -88,6 +88,8 @@ class WeReadOmniClient:
         try:
             completed = subprocess.run(  # noqa: S603 - fixed local runtime, no shell
                 command,
+                env={k: v for k, v in os.environ.items()
+                     if k not in {"DOUBAN_COOKIE", "WEREAD_API_KEY", "WEREAD_API_KEY_FILE"}},
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,

@@ -11,6 +11,8 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
+from http.client import HTTPException
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 from urllib.error import URLError
@@ -21,7 +23,7 @@ from douban_weread.inbox_weread import WEREAD_LOOKUP_ERRORS, WeReadEditionLookup
 from douban_weread.inbox_wish import DoubanWishFlow, WISH_FLOW_ERRORS, WishFlowKind
 from douban_weread.providers.douban import DoubanBookSearchClient, DoubanProviderError
 from douban_weread.providers.douban.normalize import normalize_isbn
-from douban_weread.providers.weread.omni import omni_client_if_available
+from douban_weread.providers.weread import WeReadClient, WeReadProviderError, omni_client_if_available
 from douban_weread.reconciliation import ReconciliationAction
 
 
@@ -113,8 +115,16 @@ class _DoubanLookupError(DoubanProviderError):
 
 
 class _BatchDoubanSearch(DoubanBookSearchClient):
+    _paused: tuple[str, str, int] | None = None
+
     def _get_text(self, url):
         stage = "search" if urlsplit(url).path == "/subject_search" else "detail"
+        # A blocked search does not prevent an explicitly provided subject URL.
+        # Once details are blocked no new edition can be verified this batch.
+        if self._paused and self._paused[0] in (stage, "detail"):
+            error = _DoubanLookupError(*self._paused)
+            error.diagnostic["skipped"] = True
+            raise error
         try:
             return super()._get_text(url)
         except DoubanProviderError as exc:
@@ -122,6 +132,8 @@ class _BatchDoubanSearch(DoubanBookSearchClient):
             if status:
                 code = int(status.group(1))
                 category = {403: "forbidden", 418: "upstream_rejected", 429: "rate_limited"}.get(code, "http_error")
+                if code in (403, 418, 429):
+                    self._paused = (stage, category, code)
                 raise _DoubanLookupError(stage, category, code) from exc
             if isinstance(exc.__cause__, URLError):
                 reason = exc.__cause__.reason
@@ -134,73 +146,145 @@ class _BatchDoubanSearch(DoubanBookSearchClient):
             raise _DoubanLookupError(stage, "network_error") from exc
 
 
-def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool) -> list[dict]:
-    results = []
-    matched = []
-    for book in dict.fromkeys(books):
-        row = {"title": book.title or book.douban_url}
-        results.append(row)
-        try:
-            candidates = _candidates(book, search)
-        except DoubanProviderError as exc:
-            row["douban"] = "lookup_error"
-            diagnostic = getattr(exc, "diagnostic", {"category": "provider_error"})
-            row["douban_error"] = diagnostic
-            row["douban_message"] = {
-                "search": "豆瓣搜索暂不可用",
-                "detail": "豆瓣书籍详情暂不可用",
-            }.get(diagnostic.get("stage"), "豆瓣查询暂不可用")
-            continue
+_WEREAD_ERRORS = WEREAD_LOOKUP_ERRORS + (OSError, HTTPException)
+
+
+def _resolve_douban(book, row, search):
+    try:
+        candidates = _candidates(book, search)
+    except (DoubanProviderError, ValueError, OSError, HTTPException) as exc:
+        row["douban"] = "lookup_error"
+        diagnostic = getattr(exc, "diagnostic", {"category": "provider_error"})
+        row["douban_error"] = diagnostic
+        row["douban_message"] = {
+            "search": "豆瓣搜索暂不可用",
+            "detail": "豆瓣书籍详情暂不可用",
+        }.get(diagnostic.get("stage"), "豆瓣查询暂不可用")
+        return None
+    if not candidates:
+        row["douban"] = "no_match"
+        return None
+    if book.subject_id:
+        candidates = [edition for edition in candidates if edition.douban_id == book.subject_id]
         if not candidates:
-            row["douban"] = "no_match"
-            continue
-        if book.subject_id:
-            candidates = [edition for edition in candidates if edition.douban_id == book.subject_id]
-            if not candidates:
-                row["douban"] = "invalid_choice"
+            row["douban"] = "invalid_choice"
+            return None
+    if len(candidates) != 1:
+        row["douban"] = "choose"
+        row["choices"] = [
+            {"subject_id": e.douban_id, "title": e.title, "authors": e.authors,
+             "publisher": e.publisher, "date": e.publish_date, "isbn": e.isbn}
+            for e in candidates
+        ]
+        return None
+    edition = candidates[0]
+    row["title"] = edition.title
+    row["douban_url"] = f"https://book.douban.com/subject/{edition.douban_id}/"
+    row["douban"] = "matched"
+    return edition
+
+
+def _commit_wish(wish, edition, row):
+    if wish is None:
+        row["douban"] = "wish_unavailable"
+        return
+    try:
+        result = wish.commit(edition.douban_id)
+    except WISH_FLOW_ERRORS + (HTTPException,) as exc:
+        row["douban"] = "write_error"
+        if isinstance(exc, _DoubanLookupError):
+            row["douban_error"] = exc.diagnostic
+        return
+    if result.kind is WishFlowKind.WRITTEN:
+        row["douban"] = "added"
+    elif result.kind is WishFlowKind.ALREADY_WISH:
+        row["douban"] = "already_wish"
+    else:
+        row["douban"] = _PRESERVED.get(getattr(result.decision, "action", None), "blocked")
+
+
+def _independent_edition(book, row):
+    # Never use a failed choice or a conflicting subject as evidence.
+    if book.subject_id or row["douban"] in {"choose", "invalid_choice"}:
+        return None
+    if book.douban_url and row["douban"] == "no_match":
+        return None
+    if not book.isbn and not (book.title and author_key(book.author)):
+        row["weread"] = "insufficient_metadata"
+        return None
+    row["weread_source"] = "input"
+    return Edition(title=book.title, authors=[book.author] if book.author else [],
+                   isbn=normalize_isbn(book.isbn))
+
+
+def _verified_input(source, selected):
+    # An independent ISBN is the only edition identifier when Douban is down.
+    isbn = source.isbn
+    if not isbn or isbn != selected.isbn:
+        return False
+    if re.fullmatch(r"97[89][0-9]{10}", isbn):
+        valid = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(isbn)) % 10 == 0
+    elif re.fullmatch(r"[0-9]{9}[0-9X]", isbn):
+        valid = sum((10 - i) * (10 if ch == "X" else int(ch)) for i, ch in enumerate(isbn)) % 11 == 0
+    else:
+        return False
+    if source.authors:
+        author = author_key(source.authors[0])
+        if not author or author not in {author_key(a) for a in selected.authors}:
+            return False
+    return valid and (not source.title or title_key(source.title) == title_key(selected.title))
+
+
+def _read_weread(lookup, edition, independent):
+    if lookup is None:
+        return {"weread": "catalog_unavailable"}, None
+    try:
+        result = lookup.lookup(edition)
+    except _WEREAD_ERRORS:
+        return {"weread": "lookup_error"}, None
+    if result.kind is not WeReadLookupKind.EXACT:
+        return {"weread": result.kind.value}, None
+    selected = result.selected_edition
+    if not selected or not selected.weread_id:
+        return {"weread": "no_id"}, None
+    if independent and not _verified_input(edition, selected):
+        return {"weread": "needs_confirmation"}, None
+    data = {"weread": "matched"}
+    if result.deep_link:
+        data["deep_link"] = result.deep_link
+    return data, selected.weread_id
+
+
+def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool,
+                  weread_only=False, douban_only=False) -> list[dict]:
+    results = []
+    queued = []
+    matched = []
+    # One owner of the catalog/cache. Reads can overlap the next serial Douban
+    # lookup, but mutations on both platforms stay on the caller's thread.
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        for book in dict.fromkeys(books):
+            row = {"title": book.title or book.douban_url, "douban": "skipped"}
+            results.append(row)
+            edition = None if weread_only else _resolve_douban(book, row, search)
+            if not douban_only:
+                source = edition or _independent_edition(book, row)
+                if source:
+                    future = reader.submit(_read_weread, lookup, source, edition is None)
+                    queued.append((row, future, edition is None and bool(book.douban_url)))
+            if write and edition:
+                _commit_wish(wish, edition, row)
+        for row, future, unverified_url in queued:
+            data, book_id = future.result()
+            row.update(data)
+            if not write or not book_id:
                 continue
-        if len(candidates) != 1:
-            row["douban"] = "choose"
-            row["choices"] = [
-                {"subject_id": e.douban_id, "title": e.title, "authors": e.authors,
-                 "publisher": e.publisher, "date": e.publish_date, "isbn": e.isbn}
-                for e in candidates
-            ]
-            continue
-        edition = candidates[0]
-        row["title"] = edition.title
-        row["douban_url"] = f"https://book.douban.com/subject/{edition.douban_id}/"
-        if write:
-            try:
-                result = wish.commit(edition.douban_id)
-            except WISH_FLOW_ERRORS:
-                row["douban"] = "write_error"
-                continue
-            if result.kind is WishFlowKind.WRITTEN:
-                row["douban"] = "added"
-            elif result.kind is WishFlowKind.ALREADY_WISH:
-                row["douban"] = "already_wish"
+            if unverified_url:
+                row["weread"] = "needs_confirmation"
+            elif shelf is None:
+                row["weread"] = "shelf_adapter_unavailable"
             else:
-                row["douban"] = _PRESERVED.get(getattr(result.decision, "action", None), "blocked")
-                if row["douban"] == "blocked":
-                    continue
-        else:
-            row["douban"] = "matched"
-        try:
-            result = lookup.lookup(edition)
-        except WEREAD_LOOKUP_ERRORS:
-            row["weread"] = "lookup_error"
-            continue
-        book_id = getattr(result.selected_edition, "weread_id", None)
-        if result.kind is not WeReadLookupKind.EXACT or not book_id:
-            row["weread"] = result.kind.value if result.kind is not WeReadLookupKind.EXACT else "no_id"
-            continue
-        if result.deep_link:
-            row["deep_link"] = result.deep_link
-        if write:
-            matched.append((row, book_id))
-        else:
-            row["weread"] = "matched"
+                matched.append((row, book_id))
     if matched:
         _sync_shelf(matched, shelf)
     return results
@@ -209,7 +293,7 @@ def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool
 def _sync_shelf(matched: list[tuple[dict, str]], shelf) -> None:
     try:
         before = shelf.shelf_book_ids()
-    except WEREAD_LOOKUP_ERRORS:
+    except _WEREAD_ERRORS:
         for row, _ in matched:
             row["weread"] = "shelf_check_failed"
         return
@@ -220,13 +304,13 @@ def _sync_shelf(matched: list[tuple[dict, str]], shelf) -> None:
         try:
             response = shelf.add_to_shelf(book_id)
             pending[book_id] = "submitted_unverified" if response.get("succ") in (1, "1") else "write_unverified"
-        except WEREAD_LOOKUP_ERRORS:
+        except _WEREAD_ERRORS:
             pending[book_id] = "write_unverified"
     after = set()
     if pending:
         try:
             after = shelf.shelf_book_ids()
-        except WEREAD_LOOKUP_ERRORS:
+        except _WEREAD_ERRORS:
             pass
     for row, book_id in matched:
         if book_id in before:
@@ -252,13 +336,16 @@ def _time_call(metrics, lock, name, call, *args, **kwargs):
 def _attach_lookup_timers(search, provider, metrics):
     """Measure requests inside the batch process without exposing queries or payloads."""
     lock = Lock()
-    transport = search._transport
+    if search is not None:
+        transport = search._transport
 
-    def timed_transport(url, headers):
-        stage = "douban_search" if urlsplit(url).path == "/subject_search" else "douban_detail"
-        return _time_call(metrics, lock, stage, transport, url, headers)
+        def timed_transport(url, headers):
+            stage = "douban_search" if urlsplit(url).path == "/subject_search" else "douban_detail"
+            return _time_call(metrics, lock, stage, transport, url, headers)
 
-    search._transport = timed_transport
+        search._transport = timed_transport
+    if provider is None:
+        return
     get_books = provider.search_books
     get_book = provider.get_book
 
@@ -283,6 +370,8 @@ class _BatchCatalog:
         self.pending = {}
         self.details: dict[str, Edition] = {}
         self.cache_hits = 0
+        self.searches = {}
+        self.search_hits = 0
 
     def search_books(self, keyword, *, count=10):
         # The previous search can stop at an exact match mid-window.
@@ -290,7 +379,14 @@ class _BatchCatalog:
             future.cancel()
         wait(self.pending.values())
         self.pending.clear()
-        candidates = self.provider.search_books(keyword, count=count)
+        if not keyword.strip():
+            return []
+        key = (keyword, count)
+        if key in self.searches:
+            self.search_hits += 1
+        else:
+            self.searches[key] = self.provider.search_books(keyword, count=count)
+        candidates = self.searches[key]
         self.order = list(dict.fromkeys(candidate.book_id for candidate in candidates))
         return candidates
 
@@ -312,17 +408,43 @@ class _BatchCatalog:
             return self.details[book_id]
         edition = self._get_detail(book_id)
         if edition is not None:
+            if edition.weread_id and edition.weread_id != book_id:
+                raise WeReadProviderError("Unexpected WeRead detail identity")
             self.details[book_id] = edition
         return edition
 
 
-def main() -> int:
+def _catalog_provider():
+    """Use the same in-process client as the WeRead CLI. Never retry on another account."""
+    key = os.getenv("WEREAD_API_KEY", "").strip()
+    path = os.getenv("WEREAD_API_KEY_FILE", "").strip()
+    if not key and path:
+        key_file = Path(path).expanduser()
+        if not key_file.is_file() or key_file.stat().st_mode & 0o077:
+            raise ValueError("Expected a private key file")
+        with key_file.open(encoding="utf-8") as stream:
+            key = stream.read(4097).strip()
+        if not key.startswith("wrk-") or len(key) > 4096 or any(c.isspace() for c in key):
+            raise ValueError("Invalid key file")
+    if key:
+        return WeReadClient(api_key=key, skill_version=os.getenv("WEREAD_SKILL_VERSION", ""))
+    return omni_client_if_available()
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--weread-only", action="store_true", help="Read WeRead directly from input metadata")
+    mode.add_argument("--douban-only", action="store_true", help="Skip WeRead entirely")
     parser.add_argument("--timing", action="store_true", help="Include read-only lookup timings")
-    parser.add_argument("--detail-workers", type=int, choices=(1, 2, 3), default=1,
+    parser.add_argument("--detail-workers", type=int, choices=(1, 2, 3),
                         help="Maximum concurrent WeRead details for read-only runs")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.apply and args.weread_only:
+        parser.error("--weread-only is read-only")
+    if args.detail_workers is None:
+        args.detail_workers = 1 if args.apply else 3
     if args.apply and args.detail_workers != 1:
         parser.error("--detail-workers above 1 requires a read-only run")
     if args.apply and args.timing:
@@ -340,25 +462,36 @@ def main() -> int:
         print('{"error":"dry_run_enabled"}')
         return 2
     try:
-        shelf = omni_client_if_available() if write else None
-        if write and shelf is None:
-            print('{"error":"shelf_adapter_unavailable"}')
-            return 2
-        search = _BatchDoubanSearch()
-        lookup = WeReadEditionLookup()
+        provider = shelf = wish = None
+        if not args.douban_only:
+            try:
+                provider = _catalog_provider()
+            except _WEREAD_ERRORS:
+                pass
+            if write and provider is not None:
+                try:
+                    shelf = omni_client_if_available()
+                except _WEREAD_ERRORS:
+                    pass
+        search = None if args.weread_only else _BatchDoubanSearch()
+        if write:
+            try:
+                wish = DoubanWishFlow(search_provider=search)
+            except WISH_FLOW_ERRORS:
+                pass
         metrics = {}
         if args.timing:
-            _attach_lookup_timers(search, lookup.provider, metrics)
+            _attach_lookup_timers(search, provider, metrics)
         with ExitStack() as stack:
             executor = None
-            if args.detail_workers > 1:
+            if args.detail_workers > 1 and provider is not None:
                 executor = stack.enter_context(ThreadPoolExecutor(max_workers=args.detail_workers))
-            catalog = _BatchCatalog(lookup.provider, executor, args.detail_workers)
-            lookup.provider = catalog
+            catalog = _BatchCatalog(provider, executor, args.detail_workers)
+            lookup = WeReadEditionLookup(provider=catalog) if provider is not None else None
             start = perf_counter()
             rows = process_books(
-                books, search=search, wish=DoubanWishFlow(search_provider=search) if write else None,
-                lookup=lookup, shelf=shelf, write=write,
+                books, search=search, wish=wish, lookup=lookup, shelf=shelf, write=write,
+                weread_only=args.weread_only, douban_only=args.douban_only,
             )
             for future in catalog.pending.values():
                 future.cancel()
@@ -374,6 +507,8 @@ def main() -> int:
             "elapsed_seconds": round(perf_counter() - start, 3),
             "stages": metrics,
             "weread_detail_cache_hits": catalog.cache_hits,
+            "weread_search_cache_hits": catalog.search_hits,
+            "weread_provider": type(provider).__name__ if provider is not None else None,
         }
     print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
     return 0
