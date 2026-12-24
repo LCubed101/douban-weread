@@ -99,7 +99,13 @@ class AuthorTests(unittest.TestCase):
             ego_local.resolve(batch.Book(TITLE, "琳达·格拉顿、其他人", ISBN), self.search)
 
     def test_403_after_resolution_pins_isbn_for_ego_and_keeps_cloud_shelf(self):
-        self.wish.commit.side_effect = batch._DoubanLookupError("detail", "forbidden", 403)
+        self.check_detail_handoff(403, "forbidden")
+
+    def test_503_after_resolution_pins_isbn_for_ego_and_keeps_cloud_shelf(self):
+        self.check_detail_handoff(503, "service_unavailable")
+
+    def check_detail_handoff(self, status, category):
+        self.wish.commit.side_effect = batch._DoubanLookupError("detail", category, status)
         self.edition.isbn = "978-7-5086-8507-6"
         row = self.process(BOOK)
         self.assertEqual((row["douban"], row["weread"]), ("write_error", "added_verified"))

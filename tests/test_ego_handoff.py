@@ -22,6 +22,12 @@ EDITION = Edition(title=BOOK.title, authors=[BOOK.author], douban_id=SID, isbn=I
 
 class PhaseTests(unittest.TestCase):
     def test_preflight_post_and_readback_rejections_are_distinct(self):
+        self.check_phases(403, "forbidden")
+
+    def test_503_only_allows_saving_before_a_post(self):
+        self.check_phases(503, "service_unavailable")
+
+    def check_phases(self, status, category):
         for stage, index in (("interest", 0), ("auth", 1), ("post", 2), ("readback", 3)):
             with self.subTest(stage=stage):
                 client = batch._BatchInterest(cookie="")
@@ -29,7 +35,7 @@ class PhaseTests(unittest.TestCase):
                 responses = [_HttpResponse(200, '{"interest_status":null}', URL),
                              _HttpResponse(200, '{}', URL), _HttpResponse(200, '{"r":0}', URL),
                              _HttpResponse(200, '{"interest_status":"wish"}', URL)]
-                responses[index] = _HttpResponse(403, "private", URL)
+                responses[index] = _HttpResponse(status, "private", URL)
                 client._transport = Mock(side_effect=responses)
                 search = Mock()
                 search.get_by_subject_id.return_value = EDITION
@@ -40,14 +46,22 @@ class PhaseTests(unittest.TestCase):
                 row = {}
                 batch._commit_wish(wish, EDITION, row)
                 self.assertEqual(row["douban_error"]["stage"], stage)
+                self.assertEqual(row["douban_error"]["http_status"], status)
+                self.assertEqual(row["douban_error"]["category"], category)
                 self.assertEqual(row["douban_error"]["mutation_attempted"], index >= 2)
+                self.assertEqual(client._transport.call_count, index + 1)
+                with patch.object(cloud, "sign", return_value="test") as signer:
+                    cloud.attach([row], [BOOK], "123", None)
+                self.assertEqual(signer.call_args.args[0][0][0], "check" if index >= 2 else "wish")
                 self.assertNotIn("private", str(row))
 
-    def test_only_403_qualified_and_safe_modes(self):
+    def test_only_allowed_douban_stages_and_statuses_qualify(self):
         rows = [dict(douban="write_error", douban_error=dict(stage=stage, http_status=status))
                 for stage, status in [("search",403), ("detail",403), ("post",403), ("readback",403),
-                                      ("detail",418), ("search",429), ("weread",403)]]
+                                      ("detail",418), ("search",429), ("weread",403),
+                                      ("detail",500), ("search",502), ("weread",503)]]
         rows.append(dict(douban="choose", douban_error=dict(stage="detail",http_status=403)))
+        rows.append(dict(douban="choose", douban_error=dict(stage="detail",http_status=503)))
         books = [batch.Book(str(i)) for i in range(len(rows))]
         with patch.object(cloud, "sign", return_value="test") as signer:
             cloud.attach(rows, books, "123", None)
@@ -56,9 +70,13 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(sum("douban_local" in r for r in rows), 4)
 
     def test_dry_run_never_signs_and_weread_still_works(self):
+        self.check_dry_run(403)
+        self.check_dry_run(503)
+
+    def check_dry_run(self, status):
         import io
         from contextlib import redirect_stdout
-        search = batch._BatchDoubanSearch(transport=lambda *_: SimpleNamespace(status=403, body=""))
+        search = batch._BatchDoubanSearch(transport=lambda *_: SimpleNamespace(status=status, body=""))
         provider = Mock()
         provider.search_books.return_value = []
         with patch.dict(os.environ, {"DOUBAN_EGO_HANDOFF": "1"}, clear=True), \
@@ -71,9 +89,15 @@ class PhaseTests(unittest.TestCase):
         attach.assert_not_called()
 
     def test_apply_403_includes_one_handoff_without_losing_weread(self):
+        self.check_apply(403)
+
+    def test_apply_503_includes_one_handoff_without_losing_weread(self):
+        self.check_apply(503)
+
+    def check_apply(self, status):
         import io
         from contextlib import redirect_stdout
-        search = batch._BatchDoubanSearch(transport=lambda *_: SimpleNamespace(status=403, body=""))
+        search = batch._BatchDoubanSearch(transport=lambda *_: SimpleNamespace(status=status, body=""))
         provider = Mock()
         provider.search_books.return_value = []
         with patch.dict(os.environ, {"DOUBAN_EGO_HANDOFF": "1"}, clear=True), \
@@ -152,6 +176,32 @@ class SignedTests(unittest.TestCase):
         self.assertTrue(b.call_args.args[0]["write"])
         self.h.set_state.assert_called_once_with(SID, BOOK.title, "wish")
 
+    def test_search_503_pauses_and_signs_one_batch_including_skipped_titles(self):
+        transport = Mock(return_value=SimpleNamespace(status=503, body="private"))
+        books = [batch.Book("夜晚的潜水艇"), batch.Book("九诗心")]
+        rows = batch.process_books(books, search=batch._BatchDoubanSearch(transport=transport),
+                                   wish=None, lookup=None, shelf=None, write=True)
+        transport.assert_called_once()
+        self.assertTrue(rows[1]["douban_error"]["skipped"])
+        self.assertNotIn("private", str(rows))
+        cloud.attach(rows, books, "123", self.key)
+        self.assertNotIn("local_handoff", rows[1])
+        jobs = cloud.verify(rows[0]["local_handoff"], self.pub)[3]
+        self.assertEqual(jobs, [("wish", book) for book in books])
+
+    def test_signed_503_after_possible_save_never_replays_even_when_empty(self):
+        browser = Mock(return_value="empty")
+        for stage in ("detail", "post", "readback"):
+            row = dict(douban="write_error", douban_error=dict(
+                stage=stage, http_status=503, mutation_attempted=True))
+            cloud.attach([row], [BOOK], "123", self.key)
+            self.assertEqual(row["douban_local"], "verify_only")
+            mac.receive(self.db, [row["local_handoff"]], self.pub)
+            self.execute(browser)
+        self.assertEqual(browser.call_count, 3)
+        self.assertTrue(all(not c.args[0]["write"] for c in browser.call_args_list))
+        self.h.set_state.assert_not_called()
+
     def test_human_requires_explicit_resume_and_uncertain_post_is_read_only(self):
         mac.receive(self.db,[self.token],self.pub)
         b = Mock(side_effect=["human_check","wish"])
@@ -184,8 +234,14 @@ const job={account:tag,target:{id:"1"},others:[],write:true};
 async function simulate(state,opts={}){
  let n=0,save=0;
  const p={goto:async()=>{},click:async s=>{n++;if(s.includes('save'))save++},
-   snapshot:async()=>opts.block?'豆瓣安全验证':'添加收藏：我想读这本书 保存 '+["想读","在读","读过"].map(x=>'loc=role:button[name="'+x+'"]').join(),
-   evaluate:async(f,b)=>!b?(opts.uid||"123"):typeof b==="string"?!opts.dirty:{text:state,login:true,match:!opts.wrong},
+   snapshot:async scope=>{
+     if(opts.offscreen && scope?.scope!=="full_page") return "书籍信息";
+     if(opts.block) return "豆瓣安全验证";
+     const actions=opts.partial?["想读","在读"]:["想读","在读","读过"];
+     return '添加收藏：我想读这本书 保存 '+actions.map(x=>'loc=role:button[name="'+x+'"]').join();
+   },
+   evaluate:async(f,b)=>!b?(opts.uid||"123"):typeof b==="string"?!opts.dirty:
+     {text:state,login:true,match:!opts.wrong,actions:opts.actions||["想读","在读","读过"]},
    waitForSelector:async()=>{}, waitForFunction:async()=>{},reload:async()=>{if(!opts.fail)state="我想读这本书"}};
  const r=await onPage(p,job);return [r,n,save];
 }
@@ -198,6 +254,11 @@ assert.deepEqual(await simulate("",{wrong:true}),["version_conflict",0,0]);
 assert.deepEqual(await simulate("",{dirty:true}),["review",1,0]);
 assert.deepEqual(await simulate("",{fail:true}),["unverified",2,1]);
 assert.deepEqual(await simulate(""),["added_verified",2,1]);
+assert.deepEqual(await simulate("",{offscreen:true}),["added_verified",2,1]);
+assert.deepEqual(await simulate("",{offscreen:true,partial:true}),["review",0,0]);
+assert.deepEqual(await simulate("",{offscreen:true,actions:[]}),["review",0,0]);
+assert.deepEqual(await simulate("",{offscreen:true,actions:["想读","想读","在读","读过"]}),["review",0,0]);
+assert.deepEqual(await simulate("",{offscreen:true,block:true}),["human",0,0]);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         subprocess.run(["node","-"],input=js,text=True,check=True)

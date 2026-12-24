@@ -105,11 +105,11 @@ def verify(token, pub, *, now=None):
 
 def attach(rows, books, uid, path):
     """Only the authorized --apply branch can call this. Keep unknown POSTs read-only."""
-    from douban_weread.doubao_batch import _subject_from_url
+    from douban_weread.doubao_batch import EGO_HANDOFF_HTTP, _subject_from_url
     targets, jobs = [], []
     for row, book in zip(rows, dict.fromkeys(books), strict=True):
         error = row.get("douban_error", {})
-        if row["douban"] not in ("lookup_error", "write_error") or error.get("http_status") != 403:
+        if row["douban"] not in ("lookup_error", "write_error") or error.get("http_status") not in EGO_HANDOFF_HTTP:
             continue
         stage = error.get("stage")
         if stage not in ("search", "detail", "interest", "auth", "post", "readback"):

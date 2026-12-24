@@ -1,17 +1,23 @@
 // Executed only by ego-browser nodejs. The caller injects one validated job as data.
 const SPACE = "Douban-Weread 想读接力";
+// Ego snapshots default to the viewport. Both the controls and the dialog can be below it.
+const fullSnapshot = page => page.snapshot({scope: "full_page"});
 async function view(page, book) {
-  const snapshot = await page.snapshot();
+  const snapshot = await fullSnapshot(page);
   if (/豆瓣安全验证|点击证明|登录豆瓣|扫码登录/.test(snapshot.slice(0, 900))) return "human";
   const state = await page.evaluate(b => {
-    const text = document.querySelector("#interest_sect_level")?.innerText || "";
+    const section = document.querySelector("#interest_sect_level");
+    const text = section?.innerText || "";
+    const actions = [...(section?.querySelectorAll('input[type="submit"],button,[role="button"]') || [])]
+      .filter(el => !el.disabled && el.getClientRects().length)
+      .map(el => (el.innerText || el.value || "").trim());
     const info = document.querySelector("#info")?.innerText || "";
     const title = document.querySelector("h1")?.innerText.trim();
     const isbn = info.match(/ISBN[:：]\s*([0-9X]{10,13})/)?.[1];
     const login = !!document.querySelector('#db-global-nav a[href*="/mine/"]');
     const match = location.origin === "https://book.douban.com" &&
       location.pathname === "/subject/" + b.id + "/" && title === b.title && isbn === b.isbn;
-    return { login, match, text: text.trim().slice(0, 120),
+    return { login, match, actions, text: text.trim().slice(0, 120),
       other: /(?:你|我)[^\n]{0,8}(?:其他版本|其它版本)/.test(document.body.innerText) };
   }, book);
   if (!state.login) return "human";
@@ -20,7 +26,7 @@ async function view(page, book) {
   if (/^我(?:正在|在)读这本书/.test(state.text)) return "reading";
   if (/^我读过这本书/.test(state.text)) return "read";
   if (state.other || snapshot.includes("删除这个收藏") || /修改|删除/.test(state.text)) return "review";
-  return ["想读", "在读", "读过"].every(x =>
+  return ["想读", "在读", "读过"].every(x => state.actions.filter(a => a === x).length === 1 &&
     snapshot.includes('loc=role:button[name="'+x+'"]')) ? "empty" : "review";
 }
 
@@ -49,9 +55,9 @@ async function onPage(page, job) {
   try {
     await page.waitForSelector('input[name="save"]', {state:"visible",timeout:6000});
   } catch {
-    return /安全验证|点击证明|登录豆瓣|扫码登录/.test(await page.snapshot()) ? "human" : "review";
+    return /安全验证|点击证明|登录豆瓣|扫码登录/.test(await fullSnapshot(page)) ? "human" : "review";
   }
-  const snap = await page.snapshot();
+  const snap = await fullSnapshot(page);
   const clean = await page.evaluate(id => {
     const f = document.querySelector('input[name="share-shuo"]')?.form;
     return !!f && f.action === "https://book.douban.com/j/subject/"+id+"/interest"
@@ -67,7 +73,7 @@ async function onPage(page, job) {
     await page.waitForFunction(() => document.querySelector("#interest_sect_level")?.innerText.includes("我想读这本书")
       && !document.querySelector('input[name="save"]')?.offsetWidth, undefined, {timeout:8000});
   } catch {
-    return /安全验证|点击证明|登录豆瓣|扫码登录/.test(await page.snapshot()) ? "human_check" : "unverified";
+    return /安全验证|点击证明|登录豆瓣|扫码登录/.test(await fullSnapshot(page)) ? "human_check" : "unverified";
   }
   await page.reload();
   const after = await view(page, book);

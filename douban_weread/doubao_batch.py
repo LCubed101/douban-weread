@@ -158,6 +158,10 @@ _PRESERVED = {
 }
 
 
+EGO_HANDOFF_HTTP = {403: "forbidden", 503: "service_unavailable"}
+_PAUSE_HTTP = {**EGO_HANDOFF_HTTP, 418: "upstream_rejected", 429: "rate_limited"}
+
+
 class _DoubanLookupError(DoubanProviderError):
     def __init__(self, stage, category, http_status=None):
         super().__init__(f"Douban {stage} lookup failed: {category}")
@@ -170,15 +174,17 @@ class _BatchInterest(DoubanBookInterestClient):
     """Distinguish rejection before a write from an uncertain mutation."""
 
     stage = "interest"
-    forbidden = None
+    handoff_error = None
 
     def _request(self, method, url, *, body=None):
         if method == "POST":
             self.stage = "post"
         response = super()._request(method, url, body=body)
-        if response.status == 403:
-            self.forbidden = {"stage": self.stage, "category": "forbidden", "http_status": 403,
-                              "mutation_attempted": self.stage in ("post", "readback")}
+        if response.status in EGO_HANDOFF_HTTP:
+            self.handoff_error = {
+                "stage": self.stage, "category": EGO_HANDOFF_HTTP[response.status],
+                "http_status": response.status, "mutation_attempted": self.stage in ("post", "readback"),
+            }
         if method == "POST":
             self.stage = "readback"
         return response
@@ -208,8 +214,8 @@ class _BatchDoubanSearch(DoubanBookSearchClient):
             status = re.fullmatch(r"Douban request failed with HTTP ([1-5][0-9]{2})", str(exc))
             if status:
                 code = int(status.group(1))
-                category = {403: "forbidden", 418: "upstream_rejected", 429: "rate_limited"}.get(code, "http_error")
-                if code in (403, 418, 429):
+                category = _PAUSE_HTTP.get(code, "http_error")
+                if code in _PAUSE_HTTP:
                     self._paused = (stage, category, code)
                 raise _DoubanLookupError(stage, category, code) from exc
             if isinstance(exc.__cause__, URLError):
@@ -274,16 +280,16 @@ def _commit_wish(wish, edition, row):
         return
     client = getattr(wish, "interest_provider", None)
     if isinstance(client, _BatchInterest):
-        client.forbidden = None
+        client.handoff_error = None
     try:
         result = wish.commit(edition.douban_id)
     except WISH_FLOW_ERRORS + (HTTPException,) as exc:
         row["douban"] = "write_error"
         if isinstance(exc, _DoubanLookupError):
             row["douban_error"] = exc.diagnostic
-        elif isinstance(client, _BatchInterest) and client.forbidden:
-            row["douban_error"] = client.forbidden
-        if row.get("douban_error", {}).get("http_status") == 403 and edition.isbn:
+        elif isinstance(client, _BatchInterest) and client.handoff_error:
+            row["douban_error"] = client.handoff_error
+        if row.get("douban_error", {}).get("http_status") in EGO_HANDOFF_HTTP and edition.isbn:
             row["douban_isbn"] = edition.isbn
         return
     if result.kind is WishFlowKind.WRITTEN:
