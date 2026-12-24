@@ -331,6 +331,34 @@ def _verified_input(source, selected):
             and (not source.title or title_key(source.title) == title_key(selected.title)))
 
 
+def _coming_soon(catalog, source):
+    """Return a display-only result. Never give the shelf writer a pending ID."""
+    if not source.title or not _valid_isbn(source.isbn):
+        return None
+    if not isinstance(catalog, (_BatchCatalog, WeReadClient)):
+        return None
+    match = None
+    for candidate in catalog.search_coming_soon(source.title, count=20):
+        if (not re.fullmatch(r"[0-9]{1,20}", candidate.book_id)
+                or title_key(candidate.title) != title_key(source.title)
+                or (candidate.author and not _authors_match(source.authors, [candidate.author]))):
+            continue
+        detail = catalog.get_book(candidate.book_id)
+        # The regular client can fall back to the requested ID for an incomplete
+        # response. Require the returned ID itself here, plus title, authors and ISBN.
+        if (not detail or str(detail.source_metadata.get("raw", {}).get("bookId")) != candidate.book_id
+                or not _verified_input(source, detail)):
+            continue
+        if match is not None:
+            return {"weread": "needs_confirmation"}
+        match = {"weread": "coming_soon"}
+        for link in (detail.source_metadata.get("deep_link"), candidate.deep_link):
+            if isinstance(link, str) and re.fullmatch(r"https://weread\.qq\.com/book-detail\?type=1&v=[\w-]+", link):
+                match["deep_link"] = link
+                break
+    return match
+
+
 def _read_weread(lookup, edition, independent):
     if lookup is None:
         return {"weread": "catalog_unavailable"}, None
@@ -339,6 +367,15 @@ def _read_weread(lookup, edition, independent):
     except _WEREAD_ERRORS:
         return {"weread": "lookup_error"}, None
     if result.kind is not WeReadLookupKind.EXACT:
+        try:
+            pending = _coming_soon(getattr(lookup, "provider", None), edition)
+        except _WEREAD_ERRORS:
+            # A failed supplemental search cannot negate a known alternative.
+            if result.kind is WeReadLookupKind.NOT_FOUND:
+                return {"weread": "lookup_error"}, None
+            pending = None
+        if pending:
+            return pending, None
         return {"weread": result.kind.value}, None
     selected = result.selected_edition
     if not selected or not selected.weread_id:
@@ -453,6 +490,13 @@ def _attach_lookup_timers(search, provider, metrics):
 
     provider.search_books = timed_search
     provider.get_book = timed_detail
+    if isinstance(provider, WeReadClient):
+        get_pending = provider.search_coming_soon
+
+        def timed_pending(*args, **kwargs):
+            return _time_call(metrics, lock, "weread_coming_soon", get_pending, *args, **kwargs)
+
+        provider.search_coming_soon = timed_pending
 
 
 class _BatchCatalog:
@@ -470,6 +514,14 @@ class _BatchCatalog:
         self.search_hits = 0
 
     def search_books(self, keyword, *, count=10):
+        return self._search(keyword, count, coming_soon=False)
+
+    def search_coming_soon(self, keyword, *, count=10):
+        if not isinstance(self.provider, WeReadClient):
+            return []
+        return self._search(keyword, count, coming_soon=True)
+
+    def _search(self, keyword, count, *, coming_soon):
         # The previous search can stop at an exact match mid-window.
         for future in self.pending.values():
             future.cancel()
@@ -477,13 +529,15 @@ class _BatchCatalog:
         self.pending.clear()
         if not keyword.strip():
             return []
-        key = (keyword, count)
+        key = (keyword, count, coming_soon)
         if key in self.searches:
             self.search_hits += 1
         else:
-            self.searches[key] = self.provider.search_books(keyword, count=count)
+            search = self.provider.search_coming_soon if coming_soon else self.provider.search_books
+            self.searches[key] = search(keyword, count=count)
         candidates = self.searches[key]
-        self.order = list(dict.fromkeys(candidate.book_id for candidate in candidates))
+        # Never prefetch unrelated items from mixed search.
+        self.order = [] if coming_soon else list(dict.fromkeys(candidate.book_id for candidate in candidates))
         return candidates
 
     def _get_detail(self, book_id):
@@ -523,7 +577,7 @@ def _catalog_provider():
         if not key.startswith("wrk-") or len(key) > 4096 or any(c.isspace() for c in key):
             raise ValueError("Invalid key file")
     if key:
-        return WeReadClient(api_key=key, skill_version=os.getenv("WEREAD_SKILL_VERSION", ""))
+        return WeReadClient(api_key=key, skill_version=os.getenv("WEREAD_SKILL_VERSION") or "1.0.7")
     return omni_client_if_available()
 
 

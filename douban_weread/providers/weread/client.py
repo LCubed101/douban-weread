@@ -86,6 +86,13 @@ class WeReadClient:
         self._transport = transport or self._default_transport
 
     def search_books(self, keyword: str, *, count: int = 10) -> list[WeReadSearchCandidate]:
+        return self._search(keyword, count=count, coming_soon=False)
+
+    def search_coming_soon(self, keyword: str, *, count: int = 10) -> list[WeReadSearchCandidate]:
+        """Only the explicit pending-release group in mixed search is evidence."""
+        return self._search(keyword, count=count, coming_soon=True)
+
+    def _search(self, keyword: str, *, count: int, coming_soon: bool) -> list[WeReadSearchCandidate]:
         query = keyword.strip()
         if not query:
             return []
@@ -93,7 +100,8 @@ class WeReadClient:
         payload = self._call(
             "/store/search",
             keyword=query,
-            scope=10,
+            scope=0 if coming_soon else 10,
+            context=f"查询微信读书书目《{query}》",
             count=max(1, min(count, 100)),
         )
 
@@ -101,6 +109,9 @@ class WeReadClient:
         seen: set[str] = set()
         for group in payload.get("results", []) or []:
             if not isinstance(group, dict):
+                continue
+            pending = group.get("title") == "待上架"
+            if pending != coming_soon or (pending and str(group.get("scope")) != "3"):
                 continue
             for item in group.get("books", []) or []:
                 if not isinstance(item, dict):
@@ -119,7 +130,7 @@ class WeReadClient:
                         title=title,
                         author=_optional_text(info.get("author")),
                         publisher=_optional_text(info.get("publisher")),
-                        soldout=_as_bool_flag(info.get("soldout")),
+                        soldout=pending or _as_bool_flag(info.get("soldout")),
                         deep_link=_optional_text(info.get("deepLink")),
                         search_idx=_optional_int(item.get("searchIdx")),
                         source_metadata={

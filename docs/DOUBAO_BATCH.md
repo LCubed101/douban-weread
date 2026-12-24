@@ -28,6 +28,7 @@ JSON
 |---|---|
 | `matched` / `alternative` | 同版已匹配 / 仅找到同作品其他版本，后者不自动加架 |
 | `not_found` / `unavailable` | 本次未安全匹配 / 已找到但当前不可读 |
+| `coming_soon` | 微信读书待上架。展示该书的 `deep_link`（如有），不提交书架，不计入在架数 |
 | `insufficient_metadata` / `needs_confirmation` | 缺少书目证据 / 版本仍需核实 |
 | `catalog_unavailable` / `lookup_error` | 查询配置不可用 / 本次查询失败 |
 | `shelf_adapter_unavailable` / `shelf_check_failed` | 已匹配，书架组件不可用 / 写前核对失败，未提交 |
@@ -36,6 +37,10 @@ JSON
 | `submitted_unverified` / `write_unverified` | 已提交尚未核实 / 写入结果不确定，勿盲目重试 |
 
 ## 微信读书配置与耗时
+
+常规查询没有命中可读的精确版本，且有书名和校验有效的 ISBN 时，官方客户端会补查综合搜索的「待上架」分组。仅当分组明确、书目 ID 与详情一致、书名和 ISBN 精确匹配、已提供的作者通过核对且版本唯一时，才返回 `coming_soon`。仅凭 `soldout` 不能判断待上架。即使使用 `--apply` 也只展示该书的详情入口。仅用 Omni 查询时无法补查这个分组。
+
+批量入口默认使用官方技能版本 `1.0.7`，可通过 `WEREAD_SKILL_VERSION` 指定版本。使用 `--timing` 时，补查耗时单列在 `stages.weread_coming_soon`。
 
 查询优先用微信读书 CLI 的官方 Gateway 客户端。可设置 `WEREAD_API_KEY`，或只在私有启动器指定 `WEREAD_API_KEY_FILE` 指向已有的单行密钥文件（权限 600）。可用 `WEREAD_SKILL_VERSION` 指定已安装的官方技能版本。有明确配置但不可用时，不切换账号。两项密钥配置均未提供时，才使用已安装并登录的 `weread-omni` CLI 查询。书架操作始终需要 Omni，须与查询使用同一用户的账号。
 
