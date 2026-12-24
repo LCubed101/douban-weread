@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from douban_weread.doubao_batch import (
-    _BatchDoubanSearch, _candidates, _subject_from_url, _verified_input, author_key, title_key,
+    _BatchDoubanSearch, _candidates, _matches_input, _valid_isbn,
 )
 from douban_weread.ego_handoff import TOKEN, TTL, verify
 from douban_weread.providers.douban.normalize import normalize_isbn
@@ -47,7 +47,7 @@ class Search(_BatchDoubanSearch):
 def describe(edition):
     if not edition.douban_id or not re.fullmatch("[0-9]{1,20}", edition.douban_id):
         raise ValueError("Invalid subject")
-    if not _verified_input(edition, edition):
+    if not _valid_isbn(edition.isbn):
         raise ValueError("Missing or invalid ISBN")
     return dict(id=edition.douban_id, title=edition.title, isbn=edition.isbn)
 
@@ -60,9 +60,7 @@ def resolve(book, search):
         choices = [search.get_by_subject_id(i) for i in ids]
         if None in choices:
             raise ValueError("Incomplete ISBN results")
-        choices = [e for e in choices if e.isbn == normalize_isbn(book.isbn)
-                   and (not book.title or title_key(e.title) == title_key(book.title))
-                   and (not book.author or author_key(book.author) in {author_key(a) for a in e.authors})]
+        choices = [e for e in choices if _matches_input(book, e)]
     else:
         choices = _candidates(book, search)
     if book.subject_id:

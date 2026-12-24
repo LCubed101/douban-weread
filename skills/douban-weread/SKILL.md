@@ -5,7 +5,7 @@ description: 在豆包工作中把截图、书名或书单批量查到豆瓣和�
 
 # Douban-Weread
 
-用当前对话识图一次，按顺序去重，每批最多 20 本。只传书名 `title` 和看清的 `author`、`isbn`，不猜。用户给出豆瓣图书详情链接时可传 `douban_url` 并省略书名。
+用当前对话识图一次，按顺序去重，每批最多 20 本。传书名 `title` 和看清的 `isbn`，不猜。单作者用 `author`，合著用 `authors` 字符串数组，逐人分开，不混入译者。用户给出豆瓣图书详情链接时可传 `douban_url` 并省略书名。
 
 沿用云端私有启动器或已配置的环境，将 JSON 数组序列化后通过标准输入一次交给 `.venv/bin/python -m douban_weread.doubao_batch`。不把用户文字拼入 shell。默认只读，明确要求同步才加 `--apply`。仅查微信读书加 `--weread-only`，提供 ISBN 或书名和作者。只复查或补标豆瓣加 `--douban-only`，不重跑微信读书。
 

@@ -10,7 +10,7 @@ import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.client import HTTPException
 from pathlib import Path
 from threading import Lock
@@ -37,6 +37,10 @@ class Book:
     subject_id: str = ""
     douban_url: str = ""
 
+    @property
+    def authors(self) -> list[str]:
+        return _split_authors(self.author) if self.author else []
+
 
 def _subject_from_url(value: str) -> str:
     parsed = urlsplit(value)
@@ -51,12 +55,22 @@ def parse_books(value: object) -> list[Book]:
         raise ValueError("Expected an array of 1–20 books")
     books = []
     for item in value:
-        fields = {"title", "author", "isbn", "subject_id", "douban_url"}
+        fields = {"title", "author", "authors", "isbn", "subject_id", "douban_url"}
         if not isinstance(item, dict) or item.keys() - fields:
             raise ValueError("Unexpected book fields")
+        if "authors" in item:
+            item = item.copy()
+            names = item.pop("authors")
+            if ("author" in item or not isinstance(names, list) or not names
+                    or any(not isinstance(n, str) or not n.strip() for n in names)):
+                raise ValueError("Expected an unambiguous author list")
+            # Keep the existing hashable Book and signed handoff wire format.
+            item["author"] = "、".join(n.strip() for n in names)
         if any(not isinstance(v, str) or len(v) > 200 for v in item.values()):
             raise ValueError("Expected short string fields")
         book = Book(**{key: val.strip() for key, val in item.items()})
+        if any(not _author_identity(name)[0] for name in book.authors):
+            raise ValueError("Empty author")
         if not book.title and not book.douban_url:
             raise ValueError("Expected a title or Douban URL")
         if book.douban_url:
@@ -75,11 +89,50 @@ def title_key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def author_key(value: str) -> str:
-    value = title_key(value)
+def _split_authors(value: str) -> list[str]:
+    # Never split a western name on spaces or a family-name comma.
+    return [part.strip() for part in re.split(r"[、/／;；]|(?<=[\u3400-\u9fff）)])[,，](?=\s*[\u3400-\u9fff\[])", value)]
+
+
+_LATIN_ALIAS = re.compile(r"(?<=[\u3400-\u9fff])\s*\(([A-Z][a-zA-Z.'’-]*(?:\s+[A-Z][a-zA-Z.'’-]*)+)\)$")
+
+
+def _author_identity(value: str) -> tuple[str, str]:
+    value = unicodedata.normalize("NFKC", value).strip()
     if value.startswith("[") and "]" in value:
-        value = value.split("]", 1)[1]
-    return "".join(value.split())
+        value = value.split("]", 1)[1].strip()
+    alias = _LATIN_ALIAS.search(value)
+    if alias:
+        value = value[:alias.start()]
+    return "".join(value.casefold().split()), title_key(alias[1]) if alias else ""
+
+
+def _authors_match(requested: list[str], listed: list[str]) -> bool:
+    if not requested:
+        return True
+    expected = [_author_identity(n) for n in requested]
+    names = [name for field in listed for name in _split_authors(field)]
+    # WeRead sometimes returns one space-delimited field. Only use a split
+    # corroborated by the supplied individual Chinese names.
+    if len(names) == 1 and len(expected) > 1 and all(re.search(r"[\u3400-\u9fff]", n) for n in requested):
+        names = names[0].split()
+    actual = [_author_identity(n) for n in names]
+    if len(expected) > 1 and len(expected) != len(actual):
+        return False
+    if len({key for key, _ in expected}) != len(expected):
+        return False
+    for key, alias in expected:
+        matches = [other for name, other in actual if name == key]
+        if not key or len(matches) != 1 or (alias and alias != matches[0]):
+            return False
+    return True
+
+
+def _matches_input(book: Book, edition: Edition) -> bool:
+    return bool(edition.douban_id
+                and (not book.title or title_key(edition.title) == title_key(book.title))
+                and (not book.isbn or normalize_isbn(edition.isbn) == normalize_isbn(book.isbn))
+                and _authors_match(book.authors, edition.authors))
 
 
 def _candidates(book: Book, search) -> list[Edition]:
@@ -94,10 +147,7 @@ def _candidates(book: Book, search) -> list[Edition]:
         editions = search.search_by_title(book.title, count=20)
     return list({
         edition.douban_id: edition for edition in editions
-        if edition.douban_id
-        and (not book.title or title_key(edition.title) == title_key(book.title))
-        and (not book.isbn or normalize_isbn(edition.isbn) == normalize_isbn(book.isbn))
-        and (not book.author or author_key(book.author) in {author_key(a) for a in edition.authors})
+        if _matches_input(book, edition)
     }.values())
 
 
@@ -205,6 +255,13 @@ def _resolve_douban(book, row, search):
         ]
         return None
     edition = candidates[0]
+    if edition.isbn:
+        isbn = normalize_isbn(edition.isbn)
+        if not _valid_isbn(isbn):
+            row["douban"] = "invalid_isbn"
+            return None
+        edition = replace(edition, isbn=isbn)
+        row["douban_isbn"] = isbn
     row["title"] = edition.title
     row["douban_url"] = f"https://book.douban.com/subject/{edition.douban_id}/"
     row["douban"] = "matched"
@@ -226,7 +283,7 @@ def _commit_wish(wish, edition, row):
             row["douban_error"] = exc.diagnostic
         elif isinstance(client, _BatchInterest) and client.forbidden:
             row["douban_error"] = client.forbidden
-        if row.get("douban_error", {}).get("http_status") == 403:
+        if row.get("douban_error", {}).get("http_status") == 403 and edition.isbn:
             row["douban_isbn"] = edition.isbn
         return
     if result.kind is WishFlowKind.WRITTEN:
@@ -239,34 +296,33 @@ def _commit_wish(wish, edition, row):
 
 def _independent_edition(book, row):
     # Never use a failed choice or a conflicting subject as evidence.
-    if book.subject_id or row["douban"] in {"choose", "invalid_choice"}:
+    if book.subject_id or row["douban"] in {"choose", "invalid_choice", "invalid_isbn"}:
         return None
     if book.douban_url and row["douban"] == "no_match":
         return None
-    if not book.isbn and not (book.title and author_key(book.author)):
+    if not book.isbn and not (book.title and book.authors):
         row["weread"] = "insufficient_metadata"
         return None
     row["weread_source"] = "input"
-    return Edition(title=book.title, authors=[book.author] if book.author else [],
+    return Edition(title=book.title, authors=book.authors,
                    isbn=normalize_isbn(book.isbn))
+
+
+def _valid_isbn(isbn: str | None) -> bool:
+    if not isbn:
+        return False
+    if re.fullmatch(r"97[89][0-9]{10}", isbn):
+        return sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(isbn)) % 10 == 0
+    if re.fullmatch(r"[0-9]{9}[0-9X]", isbn):
+        return sum((10 - i) * (10 if ch == "X" else int(ch)) for i, ch in enumerate(isbn)) % 11 == 0
+    return False
 
 
 def _verified_input(source, selected):
     # An independent ISBN is the only edition identifier when Douban is down.
-    isbn = source.isbn
-    if not isbn or isbn != selected.isbn:
-        return False
-    if re.fullmatch(r"97[89][0-9]{10}", isbn):
-        valid = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(isbn)) % 10 == 0
-    elif re.fullmatch(r"[0-9]{9}[0-9X]", isbn):
-        valid = sum((10 - i) * (10 if ch == "X" else int(ch)) for i, ch in enumerate(isbn)) % 11 == 0
-    else:
-        return False
-    if source.authors:
-        author = author_key(source.authors[0])
-        if not author or author not in {author_key(a) for a in selected.authors}:
-            return False
-    return valid and (not source.title or title_key(source.title) == title_key(selected.title))
+    return (_valid_isbn(source.isbn) and source.isbn == selected.isbn
+            and _authors_match(source.authors, selected.authors)
+            and (not source.title or title_key(source.title) == title_key(selected.title)))
 
 
 def _read_weread(lookup, edition, independent):
