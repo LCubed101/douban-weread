@@ -24,10 +24,11 @@ TOKEN = re.compile(r"(?<![\w-])DW1\.([A-Za-z0-9_-]{24,40000})\.([A-Za-z0-9_-]{86
 _CRYPTO = r"""
 const c=require('node:crypto'),fs=require('node:fs');
 const [op,arg]=process.argv.slice(1), msg=fs.readFileSync(0);
-if(op==='verify'){
+if(op==='verify'||op==='verify-release'){
   const key=c.createPublicKey({key:Buffer.from(arg,'base64url'),format:'der',type:'spki'});
   const [body,sig]=msg.toString().split('.');
-  if(key.asymmetricKeyType!=='ed25519'||!c.verify(null,Buffer.from('DW1.'+body),key,Buffer.from(sig,'base64url')))process.exit(1);
+  const prefix=op==='verify-release'?'WR1.':'DW1.';
+  if(key.asymmetricKeyType!=='ed25519'||!c.verify(null,Buffer.from(prefix+body),key,Buffer.from(sig,'base64url')))process.exit(1);
 }else{
   if(op==='init'&&!fs.existsSync(arg)){
     const {privateKey}=c.generateKeyPairSync('ed25519');

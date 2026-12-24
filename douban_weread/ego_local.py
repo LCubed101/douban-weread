@@ -215,10 +215,20 @@ def main():
                 print(*row)
             return
         cfg = json.loads((ROOT / "pair.json").read_text())
-        if not args.resume and db.execute("SELECT 1 FROM jobs WHERE state IN ('human','human_check','paused')").fetchone():
-            return
         if not args.resume:
-            receive(db, excerpts(cfg["session"]), cfg["public"])
+            from douban_weread.release_handoff import ROOT as RELEASE_ROOT, receive_releases
+            paused = db.execute("SELECT 1 FROM jobs WHERE state IN ('human','human_check','paused')").fetchone()
+            if paused and not (RELEASE_ROOT / "state.json").is_file():
+                return
+            responses = excerpts(cfg["session"])
+            try:
+                receive_releases(db, responses, cfg)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, sqlite3.Error):
+                # A busy watch list can be retried from the same export on the next poll.
+                print("Release import deferred", file=sys.stderr)
+            if paused:
+                return
+            receive(db, responses, cfg["public"])
         if process(db, cfg["public"], resume=args.resume) in HUMAN:
             notify()
 

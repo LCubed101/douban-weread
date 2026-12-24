@@ -331,8 +331,8 @@ def _verified_input(source, selected):
             and (not source.title or title_key(source.title) == title_key(selected.title)))
 
 
-def _coming_soon(catalog, source):
-    """Return a display-only result. Never give the shelf writer a pending ID."""
+def _coming_soon(catalog, source, *, track=False):
+    """Never give the shelf writer a pending ID, including when subscribing."""
     if not source.title or not _valid_isbn(source.isbn):
         return None
     if not isinstance(catalog, (_BatchCatalog, WeReadClient)):
@@ -356,10 +356,13 @@ def _coming_soon(catalog, source):
             if isinstance(link, str) and re.fullmatch(r"https://weread\.qq\.com/book-detail\?type=1&v=[\w-]+", link):
                 match["deep_link"] = link
                 break
+        if track:
+            match["_watch"] = [candidate.book_id, detail.isbn, detail.title,
+                               source.authors or detail.authors, match.get("deep_link", "")]
     return match
 
 
-def _read_weread(lookup, edition, independent):
+def _read_weread(lookup, edition, independent, *, track=False):
     if lookup is None:
         return {"weread": "catalog_unavailable"}, None
     try:
@@ -368,7 +371,7 @@ def _read_weread(lookup, edition, independent):
         return {"weread": "lookup_error"}, None
     if result.kind is not WeReadLookupKind.EXACT:
         try:
-            pending = _coming_soon(getattr(lookup, "provider", None), edition)
+            pending = _coming_soon(getattr(lookup, "provider", None), edition, track=track)
         except _WEREAD_ERRORS:
             # A failed supplemental search cannot negate a known alternative.
             if result.kind is WeReadLookupKind.NOT_FOUND:
@@ -389,7 +392,7 @@ def _read_weread(lookup, edition, independent):
 
 
 def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool,
-                  weread_only=False, douban_only=False) -> list[dict]:
+                  weread_only=False, douban_only=False, track_pending=False) -> list[dict]:
     results = []
     queued = []
     matched = []
@@ -403,8 +406,10 @@ def process_books(books: list[Book], *, search, wish, lookup, shelf, write: bool
             if not douban_only:
                 source = edition or _independent_edition(book, row)
                 if source:
-                    future = reader.submit(_read_weread, lookup, source, edition is None)
-                    queued.append((row, future, edition is None and bool(book.douban_url)))
+                    unverified = edition is None and bool(book.douban_url)
+                    future = reader.submit(_read_weread, lookup, source, edition is None,
+                                           track=track_pending and write and not unverified and not weread_only)
+                    queued.append((row, future, unverified))
             if write and edition:
                 _commit_wish(wish, edition, row)
         for row, future, unverified_url in queued:
@@ -584,6 +589,8 @@ def _catalog_provider():
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Allow writes to configured accounts")
+    parser.add_argument("--track-pending", action="store_true",
+                        help="Include a signed pending-release receipt for authorized image sync")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--weread-only", action="store_true", help="Read WeRead directly from input metadata")
     mode.add_argument("--douban-only", action="store_true", help="Skip WeRead entirely")
@@ -593,6 +600,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.apply and args.weread_only:
         parser.error("--weread-only is read-only")
+    if args.track_pending and (not args.apply or args.douban_only or os.getenv("DOUBAN_EGO_HANDOFF") != "1"):
+        parser.error("--track-pending requires paired, two-platform --apply")
     if args.detail_workers is None:
         args.detail_workers = 1 if args.apply else 3
     if args.apply and args.detail_workers != 1:
@@ -643,9 +652,13 @@ def main(argv=None) -> int:
             rows = process_books(
                 books, search=search, wish=wish, lookup=lookup, shelf=shelf, write=write,
                 weread_only=args.weread_only, douban_only=args.douban_only,
+                track_pending=args.track_pending,
             )
             if write and os.getenv("DOUBAN_EGO_HANDOFF") == "1":
                 from douban_weread.ego_handoff import KEY, attach
+                if args.track_pending:
+                    from douban_weread.release_handoff import attach_releases
+                    attach_releases(rows, KEY)
                 user = interest._validate_local_cookie() if wish is not None else None
                 attach(rows, books, user.user_id if user and user.ok else None, KEY)
             for future in catalog.pending.values():
